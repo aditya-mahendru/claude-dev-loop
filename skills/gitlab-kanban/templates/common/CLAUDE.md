@@ -2,6 +2,11 @@
 
 {{description}}
 
+Prototype mode: false
+
+(`true` while building a prototype or hackathon entry: review findings other than Critical go to
+the follow-up story instead of being fixed. Set it back to `false` when the code is meant to last.)
+
 ## Decisions
 
 Settled choices, so nobody re-researches them. Add to this as decisions are made.

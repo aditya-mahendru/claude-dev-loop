@@ -530,6 +530,73 @@ def cmd_project_create(a):
         f"then gl mr open --story {story['iid']} --draft")
 
 
+FOLLOWUP_TITLE = "Follow-ups from code review"
+FOLLOWUP_LABELS = "follow-up,chore,P3,S,To Do"
+FOLLOWUP_BODY = """## Goal
+Collect the review findings that were real but not fixed in their own story, so none get lost.
+Work through them when there's time, or split any that grow into stories of their own.
+
+## Acceptance criteria
+"""
+
+
+def followup_story():
+    """The project's one open follow-up story, created on first use."""
+    found = api("GET", f"{P()}/issues?state=opened&labels=follow-up&per_page=100") or []
+    for it in found:
+        if it["title"] == FOLLOWUP_TITLE:
+            return it
+    return api("POST", f"{P()}/issues", {"title": FOLLOWUP_TITLE, "description": FOLLOWUP_BODY,
+                                         "labels": FOLLOWUP_LABELS})
+
+
+def cmd_mr_defer(a):
+    discussions = api("GET", f"{P()}/merge_requests/{a.mr}/discussions?per_page=100")
+    picked = []
+    for d in discussions:
+        notes = d.get("notes") or []
+        if not notes or not notes[0].get("resolvable") or notes[0].get("resolved"):
+            continue
+        if a.threads and not any(d["id"].startswith(t) for t in a.threads):
+            continue
+        meta = finding_meta(notes[0].get("body"))
+        if meta is None:
+            if a.threads:
+                raise GLError(f"thread {d['id'][:8]} isn't a Claude Reviewer finding")
+            continue
+        if meta.get("cat") == "critical":
+            if a.threads:
+                raise GLError(f"thread {d['id'][:8]} is CRITICAL: fix it, it can't be deferred")
+            continue
+        picked.append((d, meta))
+    if a.threads and len(picked) != len(a.threads):
+        raise GLError(f"found {len(picked)} of {len(a.threads)} threads open on !{a.mr}; check the ids with gl mr findings {a.mr}")
+    if not picked:
+        out(f"!{a.mr}: no open Optimization/Optional findings to defer")
+        return
+
+    story = followup_story()
+    desc = story.get("description") or FOLLOWUP_BODY
+    added = 0
+    for d, meta in picked:
+        where = (meta.get("file") or "general") + (f":{meta['line']}" if meta.get("line") else "")
+        title = meta.get("title") or "finding"
+        if re.search(re.escape(f"{title} (`{meta.get('file') or 'general'}") + r"[`:]", desc):
+            continue  # already listed from an earlier MR
+        desc = desc.rstrip("\n") + f"\n- [ ] {title} (`{where}`, {GRADE.get(meta.get('cat'), 'NOTE')} from !{a.mr})"
+        added += 1
+    if added:
+        api("PUT", f"{P()}/issues/{story['iid']}", {"description": desc + "\n"})
+
+    reason = f" {read_message(a.message).strip()}" if a.message else ""
+    for d, _ in picked:
+        api("POST", f"{P()}/merge_requests/{a.mr}/discussions/{d['id']}/notes",
+            {"body": f"Logged as a follow-up in #{story['iid']}.{reason}"})
+        api("PUT", f"{P()}/merge_requests/{a.mr}/discussions/{d['id']}", {"resolved": True})
+    left = len(re.findall(r"^- \[ \] ", desc, flags=re.M))
+    out(f"!{a.mr}: {len(picked)} finding(s) deferred to #{story['iid']} and resolved; {left} follow-ups open there")
+
+
 # ---------------------------------------------------------------- CLI
 
 def build_parser():
@@ -583,6 +650,9 @@ def build_parser():
     x = m.add_parser("reply", help="reply to a thread, optionally resolve it")
     x.add_argument("mr", type=int); x.add_argument("thread"); x.add_argument("-m", "--message", required=True)
     x.add_argument("--resolve", action="store_true"); x.set_defaults(fn=cmd_mr_reply)
+    x = m.add_parser("defer", help="log Optimization/Optional findings in the follow-up story and resolve them")
+    x.add_argument("mr", type=int); x.add_argument("threads", nargs="*", help="thread ids (prefixes ok); none = every open non-critical finding")
+    x.add_argument("-m", "--message", help="optional note added to each thread reply"); x.set_defaults(fn=cmd_mr_defer)
     x = m.add_parser("merge", help="squash and merge if mergeable, deleting the branch")
     x.add_argument("mr", type=int); x.set_defaults(fn=cmd_mr_merge)
 

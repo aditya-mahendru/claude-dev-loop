@@ -400,3 +400,58 @@ def test_unreachable(monkeypatch):
     monkeypatch.setenv("GITLAB_TOKEN", TOKEN)
     code, out = run("whoami")
     assert code == 1 and "cannot reach GitLab" in out
+
+
+# ---- gl mr defer: one follow-up story per project
+
+def _mr_with_findings(fake):
+    fake.mrs[1] = {"iid": 1, "title": "x", "sha": "a", "source_branch": "x", "state": "opened"}
+    fake.discussions[1] = [
+        _discussion("aaa111", {"cat": "critical", "file": "app.py", "line": 3, "title": "Crash"}, "x"),
+        _discussion("bbb222", {"cat": "optional", "file": "fetcher.py", "line": 52, "title": "Retry-After may be a date"}, "x"),
+        _discussion("ccc333", {"cat": "optimization", "file": "app.py", "line": 9, "title": "Cache the call"}, "x"),
+        _discussion("ddd444", None, "a human comment"),
+    ]
+
+
+def test_defer_all_creates_followup_story_and_resolves(fake):
+    _mr_with_findings(fake)
+    code, out = run("mr", "defer", "1", "-m", "prototype mode")
+    assert code == 0 and "2 finding(s) deferred to #1" in out and "2 follow-ups open" in out
+    story = fake.issues[1]
+    assert story["title"] == "Follow-ups from code review"
+    assert story["labels"] == ["follow-up", "chore", "P3", "S", "To Do"]
+    assert "- [ ] Retry-After may be a date (`fetcher.py:52`, OPTIONAL from !1)" in story["description"]
+    assert "- [ ] Cache the call (`app.py:9`, OPTIMIZATION from !1)" in story["description"]
+    states = {d["id"]: d["notes"][0]["resolved"] for d in fake.discussions[1]}
+    assert states == {"aaa111": False, "bbb222": True, "ccc333": True, "ddd444": False}
+    reply = fake.discussions[1][1]["notes"][-1]["body"]
+    assert reply == "Logged as a follow-up in #1. prototype mode"
+
+
+def test_defer_reuses_story_and_skips_duplicates(fake):
+    _mr_with_findings(fake)
+    run("mr", "defer", "1", "bbb")
+    fake.mrs[2] = {"iid": 2, "title": "y", "sha": "b", "source_branch": "y", "state": "opened"}
+    fake.discussions[2] = [_discussion("eee555", {"cat": "optional", "file": "fetcher.py", "line": 60,
+                                                  "title": "Retry-After may be a date"}, "x"),
+                           _discussion("fff666", {"cat": "optional", "file": "rank.py", "title": "Name"}, "x")]
+    code, out = run("mr", "defer", "2")
+    assert code == 0 and len(fake.issues) == 1
+    desc = fake.issues[1]["description"]
+    assert desc.count("Retry-After may be a date") == 1 and "Name (`rank.py`, OPTIONAL from !2)" in desc
+    assert "2 follow-ups open" in out
+
+
+def test_defer_refuses_critical_and_human_threads(fake):
+    _mr_with_findings(fake)
+    code, out = run("mr", "defer", "1", "aaa")
+    assert code == 1 and "CRITICAL" in out and not fake.issues
+    code, out = run("mr", "defer", "1", "ddd")
+    assert code == 1 and "isn't a Claude Reviewer finding" in out
+
+
+def test_defer_nothing_open(fake):
+    fake.mrs[1] = {"iid": 1, "title": "x", "sha": "a", "source_branch": "x", "state": "opened"}
+    fake.discussions[1] = []
+    assert "no open Optimization/Optional findings" in run("mr", "defer", "1")[1]
