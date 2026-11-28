@@ -38,6 +38,10 @@ MERGE_SETTINGS = {
     "remove_source_branch_after_merge": True,
     "squash_option": "always",
 }
+RUNTIME = {
+    "python": "Python 3.12, the same as the CI image (`.python-version` pins it locally)",
+    "none": "(language and version; must match the CI image in `.gitlab-ci.yml`)",
+}
 SETUP_STORY = """## Goal
 As the developer, I want the project's pipeline, tests and conventions in place so that every
 later story is built, checked and reviewed the same way.
@@ -509,7 +513,11 @@ def cmd_project_create(a):
         raise GLError(f"project and story #{story['iid']} created, but git clone failed: {res.stderr.strip()[:300]}")
     branch = f"{story['iid']}-setup"
     subprocess.run(["git", "-C", dest, "switch", "-q", "-c", branch], check=True)
-    values = {"name": a.name, "description": a.description or "(one paragraph: what this project is for)"}
+    values = {
+        "name": a.name,
+        "description": a.description or "(one paragraph: what this project is for)",
+        "runtime": RUNTIME.get(a.template, RUNTIME["none"]),
+    }
     added = []
     for d in tpl_dirs:
         added += copy_tree(d, dest, values)

@@ -3,6 +3,7 @@
 import importlib.machinery
 import importlib.util
 import json
+import os
 import subprocess
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,10 +119,19 @@ def test_create_python_project(fake, tmp_path):
     branch = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"], capture_output=True, text=True).stdout
     assert branch.strip() == "1-setup"
     for f in (".gitlab-ci.yml", ".pre-commit-config.yaml", ".gitignore", ".gitlab/issue_templates/Story.md",
-              "CLAUDE.md", "pytest.ini", "requirements-dev.txt", ".coveragerc", "README.md"):
+              "CLAUDE.md", "pytest.ini", "requirements-dev.txt", ".coveragerc", "README.md",
+              ".python-version", ".claude/settings.json", ".claude/hooks/tidy.sh", "scripts/check"):
         assert (repo / f).exists(), f
+    for f in (".claude/hooks/tidy.sh", "scripts/check"):
+        assert os.access(repo / f, os.X_OK), f"{f} should be executable"
+    assert (repo / ".python-version").read_text().strip() == "3.12"
+    assert "requirements.txt" in (repo / ".gitlab-ci.yml").read_text()
+    settings = json.loads((repo / ".claude/settings.json").read_text())
+    assert "Bash(gl *)" in settings["permissions"]["allow"]
+    assert settings["hooks"]["PostToolUse"][0]["matcher"] == "Edit|Write"
     claude_md = (repo / "CLAUDE.md").read_text()
     assert claude_md.startswith("# Budget Bot\n\nTracks spending.") and "{{" not in claude_md
+    assert "Runtime: Python 3.12, the same as the CI image" in claude_md and "scripts/check" in claude_md
     assert "story #1 (Doing)" in out and "protected: main" in out and "gl mr open --story 1 --draft" in out
 
 
@@ -130,6 +140,8 @@ def test_template_none_skips_python_files(fake, tmp_path):
     assert code == 0, out
     repo = tmp_path / "web-app"
     assert (repo / "CLAUDE.md").exists() and not (repo / "pytest.ini").exists()
+    assert not (repo / ".python-version").exists() and (repo / "scripts/check").exists()
+    assert "must match the CI image" in (repo / "CLAUDE.md").read_text()
 
 
 def test_existing_folder_is_refused_before_anything_is_created(fake, tmp_path):

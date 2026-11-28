@@ -8,5 +8,6 @@ coverage.xml
 report.xml
 .cache/
 .claude-runs/
+.claude/settings.local.json
 token-usage.csv
 .DS_Store
