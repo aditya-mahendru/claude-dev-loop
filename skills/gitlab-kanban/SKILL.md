@@ -26,7 +26,7 @@ Work one story from the board to Closed: plan, branch, MR, review, merge, verify
 
 ## The story loop
 
-1. **Read**: `gl story show N`. Unclear criteria, or a dependency not Closed (`gl stories`): Blocked.
+1. **Read**: `gl story show N`. Unclear criteria, or a dependency not Closed (`gl stories`): Blocked. If it says **in progress**, the story was interrupted: `git switch` to that branch, `git pull`, and continue from the first unticked criterion with the MR it names (`gl mr findings M` if it's out of draft). Don't start a new branch or MR.
 2. **Start**: `gl story move N Doing -m "Plan: …"` (2–4 lines). `git switch main && git pull`, then `git switch -c N-short-slug`.
 3. **Build**: small commits ending `Refs #N`. `scripts/check` before every push. Tick criteria as they're met: `gl story tick N "unique words from the criterion"`.
 4. **Open the MR early, as a draft**: `gl mr open --story N --draft`. Later pushes: plain `git push`.
@@ -40,6 +40,7 @@ Work one story from the board to Closed: plan, branch, MR, review, merge, verify
      "Out of scope", "hackathon scope", "rare" or "not worth it" alone aren't reasons. Anything that can crash on outside input (HTTP responses, model output, files) or lose data is fixed or deferred, never just resolved.
    - **Prototype mode** (`CLAUDE.md` says `Prototype mode: true`): the goal is basic working code. Fix CRITICAL only, and send every Optimization/Optional finding to the follow-up story in one call: `gl mr defer M`.
    - Fix everything, push once, `gl mr wait M` again.
+   - **`REPEATED FAILURE` or `REPEATED CRITICAL`** from `gl mr wait` (exit code 3): your last fix didn't change the outcome. Don't try a third time: move the story to Blocked with the error and what you tried.
 7. **Merge**: `gl mr merge M` squashes the MR into one commit and deletes the branch (only works when the pipeline is green, it's approved and all threads are resolved). Then `gl main wait`: its result is the test run on `main`, so don't run the suite again locally.
 8. **Verify and close**: `gl story move N Review`, check every criterion with evidence (the `main` pipeline, the diff, the one live run), then `gl story close N -m "summary: what changed, how each criterion was verified, MR !M, follow-ups"`. Create follow-up stories with `gl story create` instead of leaving loose ends. If a check fails: back to Doing, new branch and MR.
 

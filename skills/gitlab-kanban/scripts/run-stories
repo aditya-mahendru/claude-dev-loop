@@ -5,18 +5,28 @@
 #   run-stories 6 7 8 9 10
 #
 # Each story runs as its own `claude -p`, so no story carries the previous one's context.
-# Stops at the first story that doesn't end Closed (Blocked, hit the turn cap, or errored),
-# because later stories usually depend on earlier ones.
+# Stops at the first story that doesn't end Closed (Blocked, hit the turn or budget cap, or
+# errored), because later stories usually depend on earlier ones. Running it again resumes:
+# a story already in Doing/Review continues on its existing branch and MR.
 # Token usage per story is appended to token-usage.csv in the project folder.
 #
 # Options (environment variables):
 #   MAX_TURNS=80            turn cap per story (a guard against going in circles)
+#   MAX_BUDGET_USD=5        spending cap per story, in dollars at API list prices. Claude Code
+#                           adds up the token counts the API reports; it costs no tokens to measure.
+#                           On a subscription it's an estimate of usage, not a charge.
+#                           When a story hits it, run-stories asks at the terminal whether that story
+#                           may spend another MAX_BUDGET_USD, and continues the same session if yes.
+#                           With nobody at the terminal it stops; run it again later to resume.
+# Each run is one CSV row; "run" is 2, 3... for runs continued after a budget approval, and
+# their cost is the story's running total.
 #   CLAUDE_FLAGS="..."      extra flags for claude, default: --permission-mode auto --permission-prompts none
 #   USAGE_CSV=path          where to log usage, default: ./token-usage.csv
 
 set -euo pipefail
 
 MAX_TURNS="${MAX_TURNS:-80}"
+MAX_BUDGET_USD="${MAX_BUDGET_USD:-5}"
 USAGE_CSV="${USAGE_CSV:-token-usage.csv}"
 read -r -a FLAGS <<< "${CLAUDE_FLAGS:---permission-mode auto --permission-prompts none}"
 LOG_DIR=".claude-runs"
@@ -33,7 +43,7 @@ gl whoami >/dev/null || die "gl can't reach GitLab; check Docker and GITLAB_TOKE
 
 mkdir -p "$LOG_DIR"
 grep -qxF "$LOG_DIR/" .gitignore 2>/dev/null || echo "note: add '$LOG_DIR/' and '$USAGE_CSV' to .gitignore"
-[ -f "$USAGE_CSV" ] || echo "date,project,story,final_status,result,turns,input_tokens,cache_creation_tokens,cache_read_tokens,output_tokens,cost_usd_estimate,minutes" > "$USAGE_CSV"
+[ -f "$USAGE_CSV" ] || echo "date,project,story,final_status,run,result,turns,input_tokens,cache_creation_tokens,cache_read_tokens,output_tokens,cost_usd_estimate,minutes" > "$USAGE_CSV"
 project="$(basename "$PWD")"
 
 for n in "$@"; do
@@ -41,46 +51,94 @@ for n in "$@"; do
   if [ "$status" = "Closed" ]; then echo "#$n already closed, skipping"; continue; fi
 
   [ -z "$(git status --porcelain)" ] || die "working tree has uncommitted changes; clean it up before #$n"
-  git switch -q main && git pull -q --ff-only
+  resume=""
+  if [ "$status" = "Doing" ] || [ "$status" = "Review" ] || [ "$status" = "Blocked" ]; then
+    if found="$(gl story branch "$n" 2>/dev/null)"; then
+      br="${found%% *}"
+      git fetch -q origin
+      git switch -q "$br" 2>/dev/null || git switch -q -c "$br" --track "origin/$br"
+      git pull -q --ff-only || die "can't fast-forward $br; sort it out by hand"
+      resume="This story is already in progress on branch $br (${found#"$br"}): you are on that branch. \
+Continue from where it stopped. Don't start a new branch or MR; check gl story show $n and the open MR first. "
+      [ "$status" = "Blocked" ] && resume="${resume}It was Blocked: read its last comment, and only continue if the blocker is resolved; otherwise leave it Blocked and stop. "
+    fi
+  fi
+  [ -n "$resume" ] || { git switch -q main && git pull -q --ff-only; }
 
-  echo "#$n: starting ($status) …"
+  if [ -n "$resume" ]; then echo "#$n: resuming on $br ($status) …"; else echo "#$n: starting ($status) …"; fi
   log="$LOG_DIR/story-$n-$(date +%Y%m%d-%H%M%S).json"
-  prompt="Use the gitlab-kanban skill. Work on story #$n of this project only, from start to close, \
+  prompt="${resume}Use the gitlab-kanban skill. Work on story #$n of this project only, from start to close, \
 following the skill exactly and using gl for every GitLab action. Nobody can answer questions in this run: \
 if you would have to guess anything, move the story to Blocked with a comment saying exactly what you need, then stop. \
 Finish with one line: the story's final status."
 
-  set +e
-  claude -p "$prompt" --max-turns "$MAX_TURNS" --output-format json "${FLAGS[@]}" > "$log"
-  rc=$?
-  set -e
+  cap="$MAX_BUDGET_USD"; run=1; session=""
+  while :; do
+    set +e
+    if [ -z "$session" ]; then
+      claude -p "$prompt" --max-turns "$MAX_TURNS" --max-budget-usd "$cap" --output-format json "${FLAGS[@]}" > "$log"
+    else
+      claude -p "$prompt" --resume "$session" --max-turns "$MAX_TURNS" --max-budget-usd "$cap" \
+        --output-format json "${FLAGS[@]}" > "$log"
+    fi
+    rc=$?
+    set -e
 
-  final="$(gl story status "$n" || echo unknown)"
-  python3 - "$log" "$USAGE_CSV" "$project" "$n" "$final" <<'PY'
+    final="$(gl story status "$n" || echo unknown)"
+    # Prints: <subtype> <cost so far> <session id>, after logging the run.
+    read -r subtype spent session < <(python3 - "$log" "$USAGE_CSV" "$project" "$n" "$final" "$run" <<'PY'
 import csv, datetime, json, sys
-log, out, project, story, final = sys.argv[1:6]
+log, out, project, story, final, run = sys.argv[1:7]
 try:
     with open(log, encoding="utf-8") as fh:
         r = json.load(fh)
 except Exception:
     r = {}
 u = r.get("usage") or {}
+cost = r.get("total_cost_usd") if isinstance(r.get("total_cost_usd"), (int, float)) else None
 row = [
-    datetime.datetime.now().isoformat(timespec="minutes"), project, story, final,
+    datetime.datetime.now().isoformat(timespec="minutes"), project, story, final, run,
     r.get("subtype", "no-output"), r.get("num_turns", ""),
     u.get("input_tokens", ""), u.get("cache_creation_input_tokens", ""),
     u.get("cache_read_input_tokens", ""), u.get("output_tokens", ""),
-    round(r["total_cost_usd"], 2) if isinstance(r.get("total_cost_usd"), (int, float)) else "",
+    round(cost, 2) if cost is not None else "",
     round(r.get("duration_ms", 0) / 60000, 1) if r.get("duration_ms") else "",
 ]
 with open(out, "a", newline="") as fh:
     csv.writer(fh).writerow(row)
-tokens = sum(int(x or 0) for x in row[6:10])
-print(f"#{story}: {final} · {row[4]} · {row[5]} turns · {tokens:,} tokens · ~${row[10]} · {row[11]} min")
+tokens = sum(int(x or 0) for x in row[7:11])
+print(f"#{story}: {final} · {row[5]} · {row[6]} turns · {tokens:,} tokens · ~${row[11]} · {row[12]} min", file=sys.stderr)
+print(row[5], cost if cost is not None else 0, r.get("session_id") or "-")
 PY
+)
+    # Out of budget mid-story: ask Aditya whether this story may spend more.
+    if [ "$final" != "Closed" ] && [[ "$subtype" == *budget* ]] && [ "$session" != "-" ]; then
+      if [ ! -r /dev/tty ] || ! ( : < /dev/tty ) 2>/dev/null; then
+        echo "#$n hit its \$$cap budget and nobody is at the terminal to approve more; stopping."
+        break
+      fi
+      printf '#%s used ~$%.2f, its $%s budget, and is still %s. Allow another $%s for #%s? [y/N] ' \
+        "$n" "$spent" "$cap" "$final" "$MAX_BUDGET_USD" "$n" > /dev/tty
+      read -r answer < /dev/tty || answer=""
+      if [[ "$answer" =~ ^[Yy] ]]; then
+        # A resumed run reports the conversation's total spend, so the new cap is cumulative.
+        cap="$(python3 -c "import sys; print(round(float(sys.argv[1]) + float(sys.argv[2]), 2))" "$cap" "$MAX_BUDGET_USD")"
+        run=$((run + 1))
+        log="$LOG_DIR/story-$n-$(date +%Y%m%d-%H%M%S)-run$run.json"
+        prompt="You stopped because this story reached its spending cap. Aditya approved more budget (new cap \$$cap in total). \
+Continue story #$n from exactly where you stopped, following the gitlab-kanban skill; don't redo finished steps. \
+Finish with one line: the story's final status."
+        echo "#$n: continuing the same session with a \$$cap cap …"
+        continue
+      fi
+      echo "#$n: not approved; it stays $final. Run run-stories $n later to resume it on its branch."
+    fi
+    break
+  done
 
   if [ "$final" != "Closed" ]; then
     echo "Stopping: #$n ended as '$final' (claude exit code $rc). Log: $log"
+    echo "Run run-stories $n … again to resume it, e.g. after raising MAX_TURNS or MAX_BUDGET_USD."
     [ "$final" = "Blocked" ] && gl story show "$n" | head -3
     exit 1
   fi

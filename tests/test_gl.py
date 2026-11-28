@@ -75,6 +75,8 @@ class FakeGitLab:
             return 201, {}
 
         if parts == ["merge_requests"] and method == "GET":
+            if "search" in query:
+                return 200, [m for m in self.mrs.values() if m["state"] == "opened"]
             br = query.get("source_branch", [None])[0]
             return 200, [m for m in self.mrs.values() if m["source_branch"] == br and m["state"] == "opened"]
         if parts == ["merge_requests"] and method == "POST":
@@ -455,3 +457,89 @@ def test_defer_nothing_open(fake):
     fake.mrs[1] = {"iid": 1, "title": "x", "sha": "a", "source_branch": "x", "state": "opened"}
     fake.discussions[1] = []
     assert "no open Optimization/Optional findings" in run("mr", "defer", "1")[1]
+
+
+# ---- 14: resuming a story
+
+def test_show_points_at_open_mr_for_story_in_progress(fake):
+    fake.add_issue(5, "Chat", ["Doing"], STORY)
+    fake.mrs[3] = {"iid": 3, "title": "Draft: Chat", "description": "x\n\nRefs #5", "source_branch": "5-chat",
+                   "state": "opened", "sha": "a"}
+    fake.mrs[4] = {"iid": 4, "title": "Other", "description": "Refs #50", "source_branch": "50-x", "state": "opened", "sha": "b"}
+    code, out = run("story", "show", "5")
+    assert "in progress: branch 5-chat, MR !3 (draft). Continue there" in out
+    assert run("story", "branch", "5")[1].strip() == "5-chat !3"
+
+
+def test_branch_without_mr_falls_back_to_remote_branch(fake, repo):
+    subprocess.run(["git", "push", "-q", "origin", "7-parser"], check=True)
+    subprocess.run(["git", "fetch", "-q", "origin"], check=True)
+    fake.add_issue(7, "Parser", ["Doing"])
+    assert run("story", "branch", "7")[1].strip() == "7-parser"
+    code, out = run("story", "show", "7")
+    assert "branch 7-parser, no MR yet" in out
+
+
+def test_branch_none(fake, repo):
+    fake.add_issue(8, "X", ["To Do"])
+    code, out = run("story", "branch", "8")
+    assert code == 1 and "no open MR" in out
+    assert "in progress" not in run("story", "show", "8")[1]
+
+
+# ---- 16: loop detection
+
+def _failed_pipe(fake, pid, sha, log):
+    fake.mr_pipelines.setdefault(1, []).insert(0, {"id": pid, "sha": sha, "status": "failed", "duration": 60})
+    fake.jobs[pid] = [{"id": pid * 10, "name": "test", "stage": "test", "status": "failed"}]
+    fake.traces[pid * 10] = log
+
+
+def _mr(fake, sha):
+    fake.mrs[1] = {"iid": 1, "title": "x", "sha": sha, "source_branch": "x", "state": "opened",
+                   "detailed_merge_status": "ci_must_pass"}
+    fake.discussions.setdefault(1, [])
+
+
+def test_same_failure_twice_is_flagged(fake):
+    _mr(fake, "new")
+    _failed_pipe(fake, 50, "old", "2026-11-27T19:31:50.2Z 01O E   ModuleNotFoundError: No module named 'anthropic'\nin 0.75s\n")
+    _failed_pipe(fake, 51, "new", "2026-11-27T19:40:12.9Z 01O E   ModuleNotFoundError: No module named 'anthropic'\nin 1.02s\n")
+    code, out = run("mr", "wait", "1")
+    assert code == 3 and "REPEATED FAILURE: job test failed the same way in pipeline #50" in out
+
+
+def test_different_failure_is_not_a_loop(fake):
+    _mr(fake, "new")
+    _failed_pipe(fake, 50, "old", "E   ModuleNotFoundError: No module named 'anthropic'\n")
+    _failed_pipe(fake, 51, "new", "E   assert -1 == 3\n")
+    code, out = run("mr", "wait", "1")
+    assert code == 1 and "REPEATED" not in out
+
+
+def test_first_failure_is_not_a_loop(fake):
+    _mr(fake, "new")
+    _failed_pipe(fake, 51, "new", "E   boom\n")
+    code, out = run("mr", "wait", "1")
+    assert code == 1 and "REPEATED" not in out
+
+
+def test_critical_raised_again_after_fix_is_flagged(fake):
+    _mr(fake, "new")
+    fake.mr_pipelines[1] = [{"id": 60, "sha": "new", "status": "failed", "duration": 60}]
+    fake.jobs[60] = [{"id": 600, "name": "claude-review", "stage": "review", "status": "failed"}]
+    fake.traces[600] = "1 HIGH / Critical finding(s): fix them and push to unblock this MR.\n"
+    meta = {"cat": "critical", "file": "app.py", "line": 42, "title": "Out-of-range values crash the page"}
+    fake.discussions[1] = [_discussion("old1", meta, "x", resolved=True), _discussion("new1", meta, "x")]
+    code, out = run("mr", "wait", "1")
+    assert code == 3 and "REPEATED CRITICAL: raised again after a fix attempt: Out-of-range values crash the page" in out
+
+
+def test_new_critical_is_not_a_repeat(fake):
+    _mr(fake, "new")
+    fake.mr_pipelines[1] = [{"id": 60, "sha": "new", "status": "failed", "duration": 60}]
+    fake.jobs[60] = [{"id": 600, "name": "claude-review", "stage": "review", "status": "failed"}]
+    fake.traces[600] = "1 HIGH / Critical finding(s)\n"
+    fake.discussions[1] = [_discussion("new1", {"cat": "critical", "file": "app.py", "title": "A"}, "x")]
+    code, out = run("mr", "wait", "1")
+    assert code == 1 and "REPEATED" not in out

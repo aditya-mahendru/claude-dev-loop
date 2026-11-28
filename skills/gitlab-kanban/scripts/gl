@@ -15,6 +15,7 @@ Run `gl -h` or `gl <command> -h` for usage.
 """
 
 import argparse
+import collections
 import json
 import os
 import re
@@ -255,6 +256,29 @@ def cmd_stories(a):
         out("no stories")
 
 
+def story_mr(iid):
+    """The open MR that Refs/Closes this story, if any."""
+    mrs = api("GET", f"{P()}/merge_requests?state=opened&in=description&search={urllib.parse.quote(f'#{iid}')}&per_page=50") or []
+    pat = re.compile(rf"(?:Refs|Closes|Fixes) #{iid}\b")
+    hits = [m for m in mrs if pat.search(m.get("description") or "")]
+    return max(hits, key=lambda m: m["iid"]) if hits else None
+
+
+def story_branch(iid):
+    mr = story_mr(iid)
+    if mr:
+        return mr["source_branch"], mr
+    remote = git("branch", "-r", "--list", f"origin/{iid}-*", check=False).split()
+    return (remote[0].split("/", 1)[1], None) if remote else (None, None)
+
+
+def cmd_story_branch(a):
+    br, mr = story_branch(a.iid)
+    if not br:
+        raise GLError(f"#{a.iid} has no open MR and no origin/{a.iid}-* branch")
+    out(br + (f" !{mr['iid']}" if mr else ""))
+
+
 def cmd_story_show(a):
     it = issue(a.iid)
     st = "Closed" if it["state"] == "closed" else status_of(it["labels"])
@@ -262,6 +286,12 @@ def cmd_story_show(a):
     boxes = re.findall(r"^\s*[-*] \[( |x|X)\] (.+)$", desc, flags=re.M)
     done = sum(1 for b, _ in boxes if b.lower() == "x")
     out(f"#{it['iid']} {it['title']}", f"status: {st} · labels: {', '.join(it['labels']) or '-'} · criteria {done}/{len(boxes)} ticked")
+    if st in ("Doing", "Review", "Blocked"):
+        br, mr = story_branch(a.iid)
+        if br:
+            draft = " (draft)" if mr and re.match(r"(?i)\s*(draft:|\[draft\]|\(draft\)|wip)", mr["title"]) else ""
+            out(f"in progress: branch {br}" + (f", MR !{mr['iid']}{draft}" if mr else ", no MR yet")
+                + ". Continue there; don't start a new branch.")
     if a.full:
         out("", desc)
     else:
@@ -378,9 +408,65 @@ def mr_pipeline_for_head(mr_iid):
     return get
 
 
+NOISE_RE = re.compile(r"0x[0-9a-f]+|\b[0-9a-f]{7,40}\b|\d+(\.\d+)?")
+
+
+def failure_signature(pipe):
+    """{job name: normalised end of its log} for failed jobs, ignoring numbers, hashes and times.
+    The review job is left out: its log reads the same for any critical finding."""
+    sig = {}
+    for j in api("GET", f"{P()}/pipelines/{pipe['id']}/jobs?per_page=100") or []:
+        if j.get("status") != "failed" or j["name"] == "claude-review":
+            continue
+        tail = clean_log(api("GET", f"{P()}/jobs/{j['id']}/trace", raw=True), 15)
+        sig[j["name"]] = "\n".join(NOISE_RE.sub("#", ln).strip() for ln in tail)
+    return sig
+
+
+def repeated_failure(mr_iid, pipe):
+    """Job that failed the same way in this MR's previous failed pipeline, if any."""
+    earlier = [p for p in api("GET", f"{P()}/merge_requests/{mr_iid}/pipelines") or []
+               if p["id"] < pipe["id"] and p.get("status") == "failed"]
+    if not earlier:
+        return None
+    prev = max(earlier, key=lambda p: p["id"])
+    now, before = failure_signature(pipe), failure_signature(prev)
+    same = [name for name, sig in now.items() if sig and before.get(name) == sig]
+    return (same[0], prev) if same else None
+
+
+def repeated_criticals(mr_iid):
+    """Open critical findings already raised (and re-raised) in an earlier review of this MR."""
+    seen, repeats = collections.Counter(), []
+    discussions = api("GET", f"{P()}/merge_requests/{mr_iid}/discussions?per_page=100") or []
+    for d in discussions:
+        meta = finding_meta((d.get("notes") or [{}])[0].get("body"))
+        if meta and meta.get("cat") == "critical":
+            seen[(meta.get("file"), (meta.get("title") or "").strip().lower())] += 1
+    for d in discussions:
+        first = (d.get("notes") or [{}])[0]
+        meta = finding_meta(first.get("body"))
+        if meta and meta.get("cat") == "critical" and not first.get("resolved"):
+            if seen[(meta.get("file"), (meta.get("title") or "").strip().lower())] > 1:
+                repeats.append(meta.get("title") or "critical finding")
+    return repeats
+
+
 def cmd_mr_wait(a):
     pipe = wait_for(mr_pipeline_for_head(a.mr), a.timeout, a.interval)
     code = report_pipeline(pipe, a.log_lines)
+    if code:
+        loop = repeated_failure(a.mr, pipe)
+        if loop:
+            job, prev = loop
+            out(f"REPEATED FAILURE: job {job} failed the same way in pipeline #{prev['id']} too. "
+                "The last fix didn't change it: move the story to Blocked with this log instead of trying again.")
+            code = 3
+        again = repeated_criticals(a.mr)
+        if again:
+            out("REPEATED CRITICAL: raised again after a fix attempt: " + "; ".join(again)
+                + ". Move the story to Blocked with the finding and what you tried.")
+            code = 3
     mr = api("GET", f"{P()}/merge_requests/{a.mr}")
     appr = api("GET", f"{P()}/merge_requests/{a.mr}/approvals")
     by = ", ".join(x["user"]["name"] for x in appr.get("approved_by", [])) or "nobody"
@@ -614,6 +700,8 @@ def build_parser():
     x = st.add_parser("show", help="title, status, unticked criteria")
     x.add_argument("iid", type=int); x.add_argument("--full", action="store_true", help="print the whole description")
     x.set_defaults(fn=cmd_story_show)
+    x = st.add_parser("branch", help="print the story's branch (and open MR), for resuming it")
+    x.add_argument("iid", type=int); x.set_defaults(fn=cmd_story_branch)
     x = st.add_parser("status", help="print only the status word")
     x.add_argument("iid", type=int); x.set_defaults(fn=cmd_story_status)
     x = st.add_parser("move", help="change the board column, optionally with a comment")
@@ -640,7 +728,7 @@ def build_parser():
     x = m.add_parser("ready", help="remove Draft so the full review runs")
     x.add_argument("mr", type=int); x.set_defaults(fn=cmd_mr_ready)
     for name, fn, hlp in (("wait", cmd_mr_wait, "wait for the pipeline on the MR's latest commit"),):
-        x = m.add_parser(name, help=hlp)
+        x = m.add_parser(name, help=hlp + "; exit 1 failed, 3 the same failure repeated")
         x.add_argument("mr", type=int)
         x.add_argument("--timeout", type=int, default=1800); x.add_argument("--interval", type=int, default=15)
         x.add_argument("--log-lines", type=int, default=40); x.set_defaults(fn=fn)

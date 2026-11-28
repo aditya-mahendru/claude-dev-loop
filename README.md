@@ -20,7 +20,7 @@ Everything runs on one Mac in Docker: GitLab CE, a GitLab Runner, SonarQube.
 |---|---|
 | `skills/gitlab-kanban/` | The Claude Code skill: `SKILL.md` (the workflow), `reference/` (setup, new projects, raw API), `scripts/gl`, `scripts/run-stories` |
 | `skills/gitlab-kanban/scripts/gl` | Small GitLab CLI (Python standard library only). Each command prints a line or two instead of API JSON, so sessions stay cheap |
-| `skills/gitlab-kanban/scripts/run-stories` | Works through stories one fresh `claude -p` session at a time, stops at the first one that isn't Closed, logs tokens per story to `token-usage.csv` |
+| `skills/gitlab-kanban/scripts/run-stories` | Works through stories one fresh `claude -p` session at a time; resumes interrupted stories on their branch, caps each story's spend (`MAX_BUDGET_USD`, default $5) and asks before letting one spend more; stops at the first story that isn't Closed; logs tokens per run to `token-usage.csv` |
 | `ci-templates/` | The shared review job (`claude-review.yml`), the reviewer's prompt and `post_review.py`. Lives in GitLab as `workspace/ci-templates`; projects `include` it |
 | `stack/docker-compose.yml` | GitLab CE, runner, SonarQube and its Postgres, every image pinned |
 | `skills/gitlab-kanban/templates/` | Files `gl project create` adds to a new project: pipeline, pre-commit hooks, `.gitignore`, story template, `CLAUDE.md`, Python test setup |
