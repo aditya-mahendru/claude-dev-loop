@@ -15,7 +15,6 @@ Useful endpoints (all under `/api/v4`):
 
 | What | Call |
 |---|---|
-| Create project | `POST /projects` `{name, path, namespace_id: 3, initialize_with_readme: true, visibility: "private"}` |
 | Project settings | `PUT /projects/:id` |
 | Milestone (sprint) | `POST /projects/:id/milestones` `{title, start_date, due_date}` |
 | Start an MR pipeline | `POST /projects/:id/merge_requests/:iid/pipelines` |

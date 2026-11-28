@@ -1,31 +1,37 @@
 # Starting a new project
 
-`main` is protected in every Workspace project (push: no one, merge: maintainers; the group default applies it to new projects), so setup goes through an MR too.
+## 1. Create it
 
-1. Ask Aditya where projects live locally if unknown (e.g. `~/Projects`).
-2. Create it (see `api.md` for the call): `POST /projects` with `name`, `path`, `namespace_id: 3`, `initialize_with_readme: true`, `visibility: "private"`.
-3. Merge gates: `PUT /projects/:id` with `only_allow_merge_if_pipeline_succeeds: true`, `only_allow_merge_if_all_discussions_are_resolved: true`, `remove_source_branch_after_merge: true`, `squash_option: "always"` (one commit per MR on `main`).
-4. `git clone http://127.0.0.1:8929/workspace/<path>.git`, `cd` into it, `git switch -c setup`, and add:
-   - `.gitlab/issue_templates/Story.md` (template below)
-   - `.gitlab-ci.yml` and `.pre-commit-config.yaml` from `project-template/` in this repo (or from `workspace/sandbox`)
-   - the language's test setup in place of sandbox's Python one (`test` job, dev requirements, config), coverage as Cobertura XML so it reaches GitLab and SonarQube, every tool pinned to an exact version
-   - `CLAUDE.md`: the project's conventions **and decisions** (stack, where secrets live, e.g. "the app reads `ANTHROPIC_API_KEY` from `.env`, never committed"). The reviewer enforces it, and it stops sessions from re-researching settled questions.
-5. `pre-commit install`, then `gl mr open --story <setup story> --draft`, `gl mr ready`, `gl mr wait`, `gl mr merge`.
-6. Stories: draft the list, get Aditya's approval, then `gl story create --title … --labels feature,P2,M --body @story.md --status "To Do"`.
+Run from anywhere (it clones into `~/Projects` unless `--dir` says otherwise):
 
-## Story template
-
-```markdown
-## Goal
-As a <user>, I want <thing> so that <benefit>.
-
-## Acceptance criteria
-- [ ] ...
-- [ ] ...
-
-## Notes
-Dependencies (#N), links, decisions, open questions.
+```bash
+gl project create "Budget Bot" --description "Telegram bot that tracks spending."   # --template none for non-Python
 ```
+
+In one step this:
+- creates `workspace/budget-bot` (private, `main` protected by the group default) with the merge gates: pipeline must pass, all threads resolved, squash on merge, branch deleted after merge
+- creates story **#1 "Set up the project"** in Doing, with checkable criteria
+- clones it to `~/Projects/budget-bot` on branch `1-setup` and adds the template files, uncommitted: `.gitlab-ci.yml`, `.pre-commit-config.yaml`, `.gitignore`, `.gitlab/issue_templates/Story.md`, `CLAUDE.md`, plus `requirements-dev.txt`, `pytest.ini`, `.coveragerc` for Python
+
+If its output says `protected: NONE`, stop and tell Aditya: `main` must be protected before any work.
+
+## 2. Work story #1 like any story
+
+`cd` into the clone, then follow the story loop in `SKILL.md` from step 3 (it's already in Doing, on its branch):
+
+- **`CLAUDE.md`**: fill in the stack, where secrets live (e.g. "reads `BOT_TOKEN` from `.env`, never committed") and every decision Aditya has made. The reviewer enforces it, and it stops later sessions from re-researching settled questions. Ask about anything you'd otherwise guess.
+- **Tests**: write at least one real test. Not Python: replace the `test` job and coverage path in `.gitlab-ci.yml` with the language's tool, coverage as Cobertura XML, every tool pinned to an exact version, and add that language's pre-commit hooks.
+- `pre-commit install`, `pre-commit run --all-files`, commit (`Refs #1`), `gl mr open --story 1 --draft`, `gl mr ready`, `gl mr wait`, fix findings, `gl mr merge`, `gl main wait`, verify, `gl story close 1`.
+
+## 3. Fill the board
+
+Draft the stories as a list (title, type, priority, size, goal, criteria), get Aditya's approval, then create each:
+
+```bash
+gl story create --title "…" --labels feature,P2,S --status "To Do" --body @story.md
+```
+
+Keep stories S or M; split L. Then `run-stories 2 3 4 …`, or one story per session.
 
 ## Pinned versions
 

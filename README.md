@@ -23,7 +23,7 @@ Everything runs on one Mac in Docker: GitLab CE, a GitLab Runner, SonarQube.
 | `skills/gitlab-kanban/scripts/run-stories` | Works through stories one fresh `claude -p` session at a time, stops at the first one that isn't Closed, logs tokens per story to `token-usage.csv` |
 | `ci-templates/` | The shared review job (`claude-review.yml`), the reviewer's prompt and `post_review.py`. Lives in GitLab as `workspace/ci-templates`; projects `include` it |
 | `stack/docker-compose.yml` | GitLab CE, runner, SonarQube and its Postgres, every image pinned |
-| `project-template/` | Pipeline, pre-commit hooks and Python test setup for a new project |
+| `skills/gitlab-kanban/templates/` | Files `gl project create` adds to a new project: pipeline, pre-commit hooks, `.gitignore`, story template, `CLAUDE.md`, Python test setup |
 | `tests/` | Tests for `gl` against a fake GitLab |
 
 ## Install
@@ -40,6 +40,15 @@ Everything runs on one Mac in Docker: GitLab CE, a GitLab Runner, SonarQube.
 4. In each project, add `.claude-runs/` and `token-usage.csv` to `.gitignore`.
 
 ## Use
+
+New project (creates it on GitLab with the merge gates, opens setup story #1, clones it with the templates):
+
+```bash
+gl project create "Budget Bot" --description "Telegram bot that tracks spending."
+cd ~/Projects/budget-bot && claude
+> Use the gitlab-kanban skill and work on story #1.
+```
+
 
 Interactive, one story per session (start Claude Code from the project folder):
 

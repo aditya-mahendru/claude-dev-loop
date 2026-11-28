@@ -1,0 +1,12 @@
+.env
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.coverage
+coverage.xml
+report.xml
+.cache/
+.claude-runs/
+token-usage.csv
+.DS_Store

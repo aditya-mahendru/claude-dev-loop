@@ -44,7 +44,7 @@ Columns: Open → To Do → Doing → Review → Blocked → Closed (`gl story m
 ## More, only when needed
 
 - `reference/setup.md`: install, token, starting Docker, password reset
-- `reference/new-project.md`: creating a project, CI files, pinned versions
+- `reference/new-project.md`: starting a new project (`gl project create`, then setup story #1), pinned versions
 - `reference/api.md`: raw API calls for anything `gl` doesn't cover
 - Unattended runs over several stories: `scripts/run-stories 6 7 8` (one fresh session per story; logs tokens to `token-usage.csv`)
 
