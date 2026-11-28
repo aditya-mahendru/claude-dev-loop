@@ -1,0 +1,66 @@
+# Automatic merge request review by Claude.
+#
+# Use from any Workspace project:
+#   include:
+#     - project: workspace/ci-templates
+#       file: claude-review.yml
+# and add a `review` stage as the LAST stage, so Claude only reviews MRs that
+# already pass lint, tests and security checks.
+#
+# Needs (group-level CI/CD variables on Workspace):
+#   GITLAB_REVIEW_TOKEN  Claude Reviewer bot token (already set)
+#   ANTHROPIC_API_KEY    Claude API key, masked  (or CLAUDE_CODE_OAUTH_TOKEN)
+# The job is skipped until a Claude credential exists, and on Draft MRs.
+#
+# Findings are classified as:
+#   HIGH / Critical  must be fixed; not open to pushback. The job fails while any
+#                    exist, so with "Pipelines must succeed" the merge stays blocked
+#                    until a push fixes them (resolving the thread doesn't help).
+#   Optimization     performance improvements; author may fix or reply and resolve.
+#   Optional         nice to have; author may fix or reply and resolve.
+# MRs with no critical findings are approved by the Claude Reviewer bot.
+
+claude-review:
+  stage: review
+  image: python:3.12-slim@sha256:5e2bdb1b0d542d5039cffb8181c65930093949194a65c365dfb1b0fe13a4fa5b
+  timeout: 20m
+  interruptible: true
+  variables:
+    GIT_DEPTH: "0"
+    # Pinned versions: change deliberately, in an MR. 2.1.323 passed the live review test on 2026-11-13.
+    CLAUDE_CODE_VERSION: "2.1.323"
+    DISABLE_AUTOUPDATER: "1"
+    GITLAB_API_URL: "http://gitlab:8929/api/v4"
+    TEMPLATES_PROJECT: "workspace%2Fci-templates"
+    REVIEW_MAX_TURNS: "40"
+  rules:
+    - if: $CI_PIPELINE_SOURCE != "merge_request_event"
+      when: never
+    - if: $CI_MERGE_REQUEST_TITLE =~ /^(Draft:|\[Draft\]|\(Draft\)|WIP)/i
+      when: never
+    - if: $GITLAB_REVIEW_TOKEN && $ANTHROPIC_API_KEY
+    - if: $GITLAB_REVIEW_TOKEN && $CLAUDE_CODE_OAUTH_TOKEN
+  before_script:
+    - apt-get update -qq && apt-get install -y -qq git curl bash ca-certificates > /dev/null
+    - curl -fsSL https://claude.ai/install.sh | bash -s "$CLAUDE_CODE_VERSION"
+    - export PATH="$HOME/.local/bin:$PATH"
+    - claude --version | grep -F "$CLAUDE_CODE_VERSION"
+    # Prompt and posting script live in workspace/ci-templates, so they're edited in one place
+    - >
+      curl -fsS -H "PRIVATE-TOKEN: $GITLAB_REVIEW_TOKEN" -o /tmp/review-prompt.md
+      "$GITLAB_API_URL/projects/$TEMPLATES_PROJECT/repository/files/review-prompt.md/raw?ref=main"
+    - >
+      curl -fsS -H "PRIVATE-TOKEN: $GITLAB_REVIEW_TOKEN" -o /tmp/post_review.py
+      "$GITLAB_API_URL/projects/$TEMPLATES_PROJECT/repository/files/scripts%2Fpost_review.py/raw?ref=main"
+  script:
+    - git fetch -q origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
+    - git diff "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD" > .claude-review-diff.patch
+    - printf '# %s\n\n%s\n' "$CI_MERGE_REQUEST_TITLE" "${CI_MERGE_REQUEST_DESCRIPTION:-(no description)}" > .claude-review-context.md
+    - python3 /tmp/post_review.py --context > .claude-review-threads.json
+    - echo "Diff size $(wc -l < .claude-review-diff.patch) lines"
+    # Read-only tools plus Write (for the result file only); no shell, no network.
+    - >
+      claude -p "$(cat /tmp/review-prompt.md)"
+      --allowedTools "Read Grep Glob Write"
+      --max-turns "$REVIEW_MAX_TURNS"
+    - python3 /tmp/post_review.py .claude-review.json

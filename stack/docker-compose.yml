@@ -1,0 +1,98 @@
+# Local dev platform: GitLab CE + GitLab Runner + SonarQube
+#
+# Replaces your existing docker-compose.yml in the `gitlab` folder.
+# `name: gitlab` pins the project name, so the existing GitLab volumes
+# (gitlab_gitlab_data etc.) are reused even if the folder is renamed later.
+#
+# Versions are pinned to what was running on 2026-11-13. To upgrade, change a tag
+# here deliberately (GitLab: one minor version at a time, and keep the runner on
+# the same major.minor), then `docker compose pull && docker compose up -d`.
+#
+# Secrets: copy .env.example to .env (git-ignored) and fill it in.
+# Ports are bound to 127.0.0.1, so nothing is reachable from your network.
+#
+# Start / update:  docker compose up -d
+# GitLab:          http://127.0.0.1:8929
+# SonarQube:       http://127.0.0.1:9000   (first login admin / admin, then change it)
+
+name: gitlab
+
+services:
+  gitlab:
+    image: gitlab/gitlab-ce:19.5.5-ce.0
+    container_name: gitlab
+    restart: unless-stopped
+    hostname: gitlab
+    shm_size: "256m"
+    ports:
+      - "127.0.0.1:8929:8929"   # web UI (this Mac only)
+      - "127.0.0.1:2424:22"     # git over SSH (this Mac only)
+    environment:
+      GITLAB_OMNIBUS_CONFIG: |
+        external_url 'http://localhost:8929'
+        gitlab_rails['gitlab_shell_ssh_port'] = 2424
+
+        # Laptop-friendly tuning
+        puma['worker_processes'] = 0
+        sidekiq['concurrency'] = 10
+        prometheus_monitoring['enable'] = false
+        gitlab_rails['env'] = { 'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000' }
+        gitaly['env'] = { 'MALLOC_CONF' => 'dirty_decay_ms:1000,muzzy_decay_ms:1000' }
+    volumes:
+      - gitlab_config:/etc/gitlab
+      - gitlab_logs:/var/log/gitlab
+      - gitlab_data:/var/opt/gitlab
+
+  # Runs CI jobs. Each job gets a fresh Docker container on the shared
+  # `devtools` network, so jobs can reach http://gitlab:8929 and http://sonarqube:9000.
+  gitlab-runner:
+    image: gitlab/gitlab-runner:v19.5.3
+    container_name: gitlab-runner
+    restart: unless-stopped
+    depends_on:
+      - gitlab
+    volumes:
+      - gitlab_runner_config:/etc/gitlab-runner
+      - /var/run/docker.sock:/var/run/docker.sock
+
+  sonarqube:
+    image: sonarqube:26.11.0.134175-community
+    container_name: sonarqube
+    restart: unless-stopped
+    depends_on:
+      - sonar-db
+    ports:
+      - "127.0.0.1:9000:9000"   # this Mac only
+    environment:
+      SONAR_JDBC_URL: jdbc:postgresql://sonar-db:5432/sonar
+      SONAR_JDBC_USERNAME: sonar
+      SONAR_JDBC_PASSWORD: ${SONAR_DB_PASSWORD:?set SONAR_DB_PASSWORD in stack/.env (see .env.example)}
+    volumes:
+      - sonarqube_data:/opt/sonarqube/data
+      - sonarqube_extensions:/opt/sonarqube/extensions
+      - sonarqube_logs:/opt/sonarqube/logs
+
+  sonar-db:
+    image: postgres:16   # major pinned; a major upgrade needs a dump/restore
+    container_name: sonar-db
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: sonar
+      POSTGRES_PASSWORD: ${SONAR_DB_PASSWORD:?set SONAR_DB_PASSWORD in stack/.env (see .env.example)}
+      POSTGRES_DB: sonar
+    volumes:
+      - sonar_db:/var/lib/postgresql/data
+
+networks:
+  default:
+    name: devtools
+
+volumes:
+  gitlab_config:
+  gitlab_logs:
+  gitlab_data:
+  gitlab_runner_config:
+  sonarqube_data:
+  sonarqube_extensions:
+  sonarqube_logs:
+  sonar_db:

@@ -1,0 +1,88 @@
+#!/usr/bin/env bash
+# run-stories: work through board stories one at a time, each in a fresh Claude Code session.
+#
+#   cd ~/Projects/<project>
+#   run-stories 6 7 8 9 10
+#
+# Each story runs as its own `claude -p`, so no story carries the previous one's context.
+# Stops at the first story that doesn't end Closed (Blocked, hit the turn cap, or errored),
+# because later stories usually depend on earlier ones.
+# Token usage per story is appended to token-usage.csv in the project folder.
+#
+# Options (environment variables):
+#   MAX_TURNS=80            turn cap per story (a guard against going in circles)
+#   CLAUDE_FLAGS="..."      extra flags for claude, default: --permission-mode auto --permission-prompts none
+#   USAGE_CSV=path          where to log usage, default: ./token-usage.csv
+
+set -euo pipefail
+
+MAX_TURNS="${MAX_TURNS:-80}"
+USAGE_CSV="${USAGE_CSV:-token-usage.csv}"
+read -r -a FLAGS <<< "${CLAUDE_FLAGS:---permission-mode auto --permission-prompts none}"
+LOG_DIR=".claude-runs"
+
+die() { echo "run-stories: $*" >&2; exit 1; }
+
+[ "$#" -ge 1 ] || die "usage: run-stories <story numbers...>   e.g. run-stories 6 7 8"
+for n in "$@"; do [[ "$n" =~ ^[0-9]+$ ]] || die "not a story number: $n"; done
+command -v claude >/dev/null || die "claude not found on PATH"
+command -v gl >/dev/null || die "gl not found on PATH (see the skill's reference/setup.md)"
+git rev-parse --show-toplevel >/dev/null 2>&1 || die "run this inside the project's git repo"
+cd "$(git rev-parse --show-toplevel)"
+gl whoami >/dev/null || die "gl can't reach GitLab; check Docker and GITLAB_TOKEN"
+
+mkdir -p "$LOG_DIR"
+grep -qxF "$LOG_DIR/" .gitignore 2>/dev/null || echo "note: add '$LOG_DIR/' and '$USAGE_CSV' to .gitignore"
+[ -f "$USAGE_CSV" ] || echo "date,project,story,final_status,result,turns,input_tokens,cache_creation_tokens,cache_read_tokens,output_tokens,cost_usd_estimate,minutes" > "$USAGE_CSV"
+project="$(basename "$PWD")"
+
+for n in "$@"; do
+  status="$(gl story status "$n")"
+  if [ "$status" = "Closed" ]; then echo "#$n already closed, skipping"; continue; fi
+
+  [ -z "$(git status --porcelain)" ] || die "working tree has uncommitted changes; clean it up before #$n"
+  git switch -q main && git pull -q --ff-only
+
+  echo "#$n: starting ($status) …"
+  log="$LOG_DIR/story-$n-$(date +%Y%m%d-%H%M%S).json"
+  prompt="Use the gitlab-kanban skill. Work on story #$n of this project only, from start to close, \
+following the skill exactly and using gl for every GitLab action. Nobody can answer questions in this run: \
+if you would have to guess anything, move the story to Blocked with a comment saying exactly what you need, then stop. \
+Finish with one line: the story's final status."
+
+  set +e
+  claude -p "$prompt" --max-turns "$MAX_TURNS" --output-format json "${FLAGS[@]}" > "$log"
+  rc=$?
+  set -e
+
+  final="$(gl story status "$n" || echo unknown)"
+  python3 - "$log" "$USAGE_CSV" "$project" "$n" "$final" <<'PY'
+import csv, datetime, json, sys
+log, out, project, story, final = sys.argv[1:6]
+try:
+    with open(log, encoding="utf-8") as fh:
+        r = json.load(fh)
+except Exception:
+    r = {}
+u = r.get("usage") or {}
+row = [
+    datetime.datetime.now().isoformat(timespec="minutes"), project, story, final,
+    r.get("subtype", "no-output"), r.get("num_turns", ""),
+    u.get("input_tokens", ""), u.get("cache_creation_input_tokens", ""),
+    u.get("cache_read_input_tokens", ""), u.get("output_tokens", ""),
+    round(r["total_cost_usd"], 2) if isinstance(r.get("total_cost_usd"), (int, float)) else "",
+    round(r.get("duration_ms", 0) / 60000, 1) if r.get("duration_ms") else "",
+]
+with open(out, "a", newline="") as fh:
+    csv.writer(fh).writerow(row)
+tokens = sum(int(x or 0) for x in row[6:10])
+print(f"#{story}: {final} · {row[4]} · {row[5]} turns · {tokens:,} tokens · ~${row[10]} · {row[11]} min")
+PY
+
+  if [ "$final" != "Closed" ]; then
+    echo "Stopping: #$n ended as '$final' (claude exit code $rc). Log: $log"
+    [ "$final" = "Blocked" ] && gl story show "$n" | head -3
+    exit 1
+  fi
+done
+echo "All done. Usage log: $USAGE_CSV"

@@ -1,0 +1,7 @@
+__pycache__/
+*.pyc
+.pytest_cache/
+.claude-runs/
+token-usage.csv
+.env
+.DS_Store

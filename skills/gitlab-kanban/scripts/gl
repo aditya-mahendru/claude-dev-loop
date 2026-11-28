@@ -1,0 +1,500 @@
+#!/usr/bin/env python3
+"""gl: compact GitLab commands for the gitlab-kanban workflow.
+
+Every command prints a line or two instead of raw API JSON, so an agent's
+context stays small. Standard library only.
+
+Environment:
+  GITLAB_TOKEN  personal access token (api scope). Required. Never printed.
+  GITLAB_URL    default http://127.0.0.1:8929
+  GL_PROJECT    project path, e.g. workspace/fitcheck. Default: taken from
+                the current git repo's origin remote.
+
+Run `gl -h` or `gl <command> -h` for usage.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+STATUS = ["To Do", "Doing", "Review", "Blocked"]
+STATUS_BY_KEY = {s.lower().replace(" ", ""): s for s in STATUS} | {"open": "Open"}
+MARK_RE = re.compile(r"<!-- claude-review(?: (\{.*?\}))? -->")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]|\r")
+FINISHED = {"success", "failed", "canceled", "skipped", "manual"}
+GRADE = {"critical": "CRITICAL", "optimization": "OPTIMIZATION", "optional": "OPTIONAL"}
+
+
+class GLError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------- HTTP / config
+
+def base_url():
+    return os.environ.get("GITLAB_URL", "http://127.0.0.1:8929").rstrip("/") + "/api/v4"
+
+
+def token():
+    tok = os.environ.get("GITLAB_TOKEN", "")
+    if not tok:
+        raise GLError("GITLAB_TOKEN is not set (see reference/setup.md in the gitlab-kanban skill)")
+    return tok
+
+
+def api(method, path, data=None, raw=False):
+    body = json.dumps(data).encode() if data is not None else None
+    req = urllib.request.Request(
+        base_url() + path,
+        data=body,
+        method=method,
+        headers={"PRIVATE-TOKEN": token(), "Content-Type": "application/json"},
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            payload = resp.read()
+    except urllib.error.HTTPError as err:
+        detail = err.read().decode(errors="replace")[:300]
+        raise GLError(f"{method} {path.split('?')[0]} -> HTTP {err.code}: {detail}") from None
+    except urllib.error.URLError as err:
+        raise GLError(f"cannot reach GitLab at {base_url()}: {err.reason}. Is Docker running?") from None
+    if raw:
+        return payload.decode(errors="replace")
+    return json.loads(payload) if payload else None
+
+
+def project_path():
+    path = os.environ.get("GL_PROJECT")
+    if not path:
+        try:
+            remote = subprocess.run(["git", "remote", "get-url", "origin"], capture_output=True, text=True, check=True).stdout.strip()
+        except (subprocess.CalledProcessError, FileNotFoundError):
+            raise GLError("not in a git repo with an origin remote; set GL_PROJECT=group/project") from None
+        m = re.search(r"(?:https?://[^/]+/|ssh://[^/]+/|[^@]+@[^:]+:)(.+?)(?:\.git)?/?$", remote)
+        if not m:
+            raise GLError(f"cannot read a project path from the origin remote; set GL_PROJECT")
+        path = m.group(1)
+    return path
+
+
+def P():
+    return "/projects/" + urllib.parse.quote(project_path(), safe="")
+
+
+def out(*lines):
+    for line in lines:
+        print(line)
+
+
+# ---------------------------------------------------------------- helpers
+
+def status_of(labels):
+    for s in STATUS:
+        if s in labels:
+            return s
+    return "Open"
+
+
+def parse_status(text):
+    key = text.lower().replace(" ", "").replace("-", "")
+    if key not in STATUS_BY_KEY:
+        raise GLError(f"unknown status {text!r}; use one of: Open, To Do, Doing, Review, Blocked")
+    return STATUS_BY_KEY[key]
+
+
+def read_message(value):
+    if value == "-":
+        return sys.stdin.read()
+    if value and value.startswith("@") and os.path.isfile(value[1:]):
+        with open(value[1:], encoding="utf-8") as fh:
+            return fh.read()
+    return value
+
+
+def issue(iid):
+    return api("GET", f"{P()}/issues/{iid}")
+
+
+def set_status(iid, target):
+    others = [s for s in STATUS if s != target]
+    data = {"remove_labels": ",".join(others)}
+    if target != "Open":
+        data["add_labels"] = target
+    res = api("PUT", f"{P()}/issues/{iid}", data)
+    got = status_of(res.get("labels", []))
+    if got != target:
+        raise GLError(f"#{iid} ended up as {got!r}, expected {target!r} (labels: {res.get('labels')})")
+    return res
+
+
+def comment(iid, body):
+    api("POST", f"{P()}/issues/{iid}/notes", {"body": body})
+
+
+def git(*args, check=True):
+    res = subprocess.run(["git", *args], capture_output=True, text=True)
+    if check and res.returncode != 0:
+        raise GLError(f"git {' '.join(args)} failed: {(res.stderr or res.stdout).strip()[:400]}")
+    return res.stdout.strip()
+
+
+def clean_log(text, lines=40):
+    rows = []
+    for line in ANSI_RE.sub("", text).splitlines():
+        line = re.sub(r"^\d{4}-\d\d-\d\dT[\d:.]+Z \d\d[OE]\+? ?", "", line)  # runner timestamps
+        if line.startswith(("section_start:", "section_end:")) or not line.strip():
+            continue
+        rows.append(line[:220])
+    return rows[-lines:]
+
+
+def fmt_secs(s):
+    s = int(s or 0)
+    return f"{s // 60}m{s % 60:02d}s"
+
+
+def report_pipeline(pipe, log_lines):
+    pid, status = pipe["id"], pipe["status"]
+    jobs = api("GET", f"{P()}/pipelines/{pid}/jobs?per_page=100")
+    dur = fmt_secs(pipe.get("duration") or sum((j.get("duration") or 0) for j in jobs))
+    if status == "success":
+        out(f"pipeline #{pid} success ({dur})")
+        return 0
+    out(f"pipeline #{pid} {status} ({dur})")
+    failed = [j for j in jobs if j.get("status") == "failed"]
+    for j in failed[:2]:
+        out(f"--- failed job: {j['name']} (stage {j['stage']}) ---")
+        trace = api("GET", f"{P()}/jobs/{j['id']}/trace", raw=True)
+        out(*clean_log(trace, log_lines))
+    if len(failed) > 2:
+        out(f"(+{len(failed) - 2} more failed jobs: {', '.join(j['name'] for j in failed[2:])})")
+    return 1
+
+
+def wait_for(get_pipeline, timeout, interval):
+    deadline = time.time() + timeout
+    while True:
+        pipe = get_pipeline()
+        if pipe and pipe.get("status") in FINISHED:
+            return pipe
+        if time.time() > deadline:
+            state = pipe["status"] if pipe else "not started"
+            raise GLError(f"timed out after {fmt_secs(timeout)}; pipeline is {state}")
+        time.sleep(interval)
+
+
+def finding_meta(body):
+    m = MARK_RE.search(body or "")
+    if not m:
+        return None
+    try:
+        return json.loads(m.group(1)) if m.group(1) else {}
+    except json.JSONDecodeError:
+        return {}
+
+
+def strip_markup(body):
+    body = MARK_RE.sub("", body or "")
+    body = re.sub(r"<sub>.*?</sub>", "", body, flags=re.S)
+    return re.sub(r"\s+", " ", body.replace("**", "")).strip()
+
+
+# ---------------------------------------------------------------- commands
+
+def cmd_whoami(a):
+    me = api("GET", "/user")
+    out(f"{me['username']} @ {base_url().rsplit('/api/v4', 1)[0]}")
+
+
+def cmd_stories(a):
+    state = "all" if a.all else "opened"
+    items = api("GET", f"{P()}/issues?state={state}&per_page=100&order_by=created_at&sort=asc")
+    want = parse_status(a.status) if a.status else None
+    shown = 0
+    for it in sorted(items, key=lambda x: x["iid"]):
+        st = "Closed" if it["state"] == "closed" else status_of(it["labels"])
+        if want and st != want:
+            continue
+        other = [l for l in it["labels"] if l not in STATUS]
+        out(f"#{it['iid']:<4} {st:<8} {' '.join(other):<22} {it['title']}")
+        shown += 1
+    if not shown:
+        out("no stories")
+
+
+def cmd_story_show(a):
+    it = issue(a.iid)
+    st = "Closed" if it["state"] == "closed" else status_of(it["labels"])
+    desc = it.get("description") or ""
+    boxes = re.findall(r"^\s*[-*] \[( |x|X)\] (.+)$", desc, flags=re.M)
+    done = sum(1 for b, _ in boxes if b.lower() == "x")
+    out(f"#{it['iid']} {it['title']}", f"status: {st} · labels: {', '.join(it['labels']) or '-'} · criteria {done}/{len(boxes)} ticked")
+    if a.full:
+        out("", desc)
+    else:
+        for b, text in boxes:
+            if b == " ":
+                out(f"  [ ] {text}")
+
+
+def cmd_story_status(a):
+    it = issue(a.iid)
+    out("Closed" if it["state"] == "closed" else status_of(it["labels"]))
+
+
+def cmd_story_move(a):
+    target = parse_status(a.status)
+    set_status(a.iid, target)
+    if a.message:
+        comment(a.iid, read_message(a.message))
+    out(f"#{a.iid} -> {target}" + (" (+comment)" if a.message else ""))
+
+
+def cmd_story_comment(a):
+    comment(a.iid, read_message(a.message))
+    out(f"#{a.iid} commented")
+
+
+def cmd_story_tick(a):
+    it = issue(a.iid)
+    lines = (it.get("description") or "").split("\n")
+    open_idx = [i for i, l in enumerate(lines) if re.match(r"^\s*[-*] \[ \] ", l)]
+    if a.all:
+        hits = open_idx
+    else:
+        needle = a.text.lower()
+        hits = [i for i in open_idx if needle in lines[i].lower()]
+        if len(hits) != 1:
+            cands = "\n".join("  " + lines[i].strip() for i in open_idx) or "  (none unticked)"
+            raise GLError(f"{len(hits)} unticked criteria match {a.text!r}; be more specific. Unticked:\n{cands}")
+    for i in hits:
+        lines[i] = lines[i].replace("[ ]", "[x]", 1)
+    api("PUT", f"{P()}/issues/{a.iid}", {"description": "\n".join(lines)})
+    left = len(open_idx) - len(hits)
+    out(f"#{a.iid} ticked {len(hits)}; {left} criteria left")
+
+
+def cmd_story_close(a):
+    comment(a.iid, read_message(a.message))
+    api("PUT", f"{P()}/issues/{a.iid}", {"state_event": "close", "remove_labels": ",".join(STATUS)})
+    out(f"#{a.iid} closed")
+
+
+def cmd_story_create(a):
+    body = read_message(a.body) if a.body else ""
+    labels = [l.strip() for l in (a.labels or "").split(",") if l.strip()]
+    if a.status:
+        labels.append(parse_status(a.status))
+    it = api("POST", f"{P()}/issues", {"title": a.title, "description": body, "labels": ",".join(labels)})
+    out(f"#{it['iid']} created: {it['title']}")
+
+
+def current_branch():
+    br = git("rev-parse", "--abbrev-ref", "HEAD")
+    if br in ("HEAD", "main", "master"):
+        raise GLError(f"on {br!r}: switch to the story branch first")
+    return br
+
+
+def cmd_mr_open(a):
+    br = a.branch or current_branch()
+    existing = api("GET", f"{P()}/merge_requests?state=opened&source_branch={urllib.parse.quote(br)}")
+    if existing:
+        git("push", "-q", "-u", "origin", br)
+        mr = existing[0]
+        out(f"!{mr['iid']} already open for {br} (pushed latest) {mr['web_url']}")
+        return
+    # First push skips CI: the MR pipeline below replaces the branch pipeline it would start.
+    git("push", "-q", "-u", "-o", "ci.skip", "origin", br)
+    title = a.title or issue(a.story)["title"]
+    if a.draft and not title.lower().startswith("draft:"):
+        title = "Draft: " + title
+    desc = (read_message(a.description) + "\n\n" if a.description else "") + f"Refs #{a.story}"
+    mr = api("POST", f"{P()}/merge_requests", {
+        "source_branch": br, "target_branch": a.target, "title": title,
+        "description": desc, "remove_source_branch": True,
+    })
+    time.sleep(a.settle)
+    if mr_pipeline_for_head(mr["iid"])() is None:
+        api("POST", f"{P()}/merge_requests/{mr['iid']}/pipelines")
+    out(f"!{mr['iid']} opened{' (draft)' if a.draft else ''}: {mr['web_url']}")
+
+
+def cmd_mr_ready(a):
+    mr = api("GET", f"{P()}/merge_requests/{a.mr}")
+    title = re.sub(r"^\s*(draft:|\[draft\]|\(draft\)|wip:?)\s*", "", mr["title"], flags=re.I)
+    if title == mr["title"]:
+        out(f"!{a.mr} is already ready")
+        return
+    api("PUT", f"{P()}/merge_requests/{a.mr}", {"title": title})
+    # A title change starts no pipeline, and the review job decides "draft or not" when a
+    # pipeline is created, so start one now: this is the run that includes the review.
+    pipe = api("POST", f"{P()}/merge_requests/{a.mr}/pipelines")
+    out(f"!{a.mr} marked ready; pipeline #{pipe['id']} started with the review. Next: gl mr wait {a.mr}")
+
+
+def mr_pipeline_for_head(mr_iid):
+    def get():
+        mr = api("GET", f"{P()}/merge_requests/{mr_iid}")
+        sha = mr.get("sha")
+        pipes = api("GET", f"{P()}/merge_requests/{mr_iid}/pipelines")
+        for pipe in pipes or []:
+            if pipe.get("sha") == sha:
+                return pipe
+        return None
+    return get
+
+
+def cmd_mr_wait(a):
+    pipe = wait_for(mr_pipeline_for_head(a.mr), a.timeout, a.interval)
+    code = report_pipeline(pipe, a.log_lines)
+    mr = api("GET", f"{P()}/merge_requests/{a.mr}")
+    appr = api("GET", f"{P()}/merge_requests/{a.mr}/approvals")
+    by = ", ".join(x["user"]["name"] for x in appr.get("approved_by", [])) or "nobody"
+    open_threads = sum(
+        1 for d in api("GET", f"{P()}/merge_requests/{a.mr}/discussions?per_page=100")
+        if d["notes"] and d["notes"][0].get("resolvable") and not d["notes"][0].get("resolved")
+    )
+    out(f"!{a.mr}: approved by {by} · {open_threads} open threads · merge status {mr.get('detailed_merge_status')}")
+    sys.exit(code)
+
+
+def cmd_mr_findings(a):
+    rows = 0
+    for d in api("GET", f"{P()}/merge_requests/{a.mr}/discussions?per_page=100"):
+        notes = d.get("notes") or []
+        if not notes or not notes[0].get("resolvable"):
+            continue
+        first = notes[0]
+        if first.get("resolved") and not a.all:
+            continue
+        meta = finding_meta(first.get("body"))
+        grade = GRADE.get((meta or {}).get("cat"), "HUMAN" if meta is None else "NOTE")
+        pos = first.get("position") or {}
+        where = (meta or {}).get("file") or pos.get("new_path") or "-"
+        line = pos.get("new_line") or (meta or {}).get("line")
+        where += f":{line}" if line else ""
+        title = (meta or {}).get("title") or strip_markup(first.get("body"))[:80]
+        state = " [resolved]" if first.get("resolved") else ""
+        out(f"{d['id']}  {grade:<12} {where}  {title}{state}")
+        body = strip_markup(first.get("body"))
+        out(f"    {body[: a.chars]}{'…' if len(body) > a.chars else ''}")
+        for n in notes[1:]:
+            if not n.get("system"):
+                out(f"    ↳ {n['author']['username']}: {strip_markup(n.get('body'))[:200]}")
+        rows += 1
+    if not rows:
+        out("no open findings")
+
+
+def cmd_mr_reply(a):
+    api("POST", f"{P()}/merge_requests/{a.mr}/discussions/{a.thread}/notes", {"body": read_message(a.message)})
+    if a.resolve:
+        api("PUT", f"{P()}/merge_requests/{a.mr}/discussions/{a.thread}", {"resolved": True})
+    out(f"!{a.mr} thread {a.thread[:8]} replied" + (" and resolved" if a.resolve else ""))
+
+
+def cmd_mr_merge(a):
+    mr = api("GET", f"{P()}/merge_requests/{a.mr}")
+    status = mr.get("detailed_merge_status")
+    if status != "mergeable":
+        raise GLError(f"!{a.mr} is not mergeable yet: {status}")
+    res = api("PUT", f"{P()}/merge_requests/{a.mr}/merge", {"should_remove_source_branch": True})
+    out(f"!{a.mr} merged as {(res.get('merge_commit_sha') or res.get('sha') or '')[:8]}")
+
+
+def cmd_main_wait(a):
+    proj = api("GET", P())
+    ref = a.ref or proj.get("default_branch") or "main"
+    sha = a.sha or api("GET", f"{P()}/repository/branches/{urllib.parse.quote(ref, safe='')}")["commit"]["id"]
+
+    def get():
+        pipes = api("GET", f"{P()}/pipelines?ref={urllib.parse.quote(ref)}&sha={sha}&per_page=5")
+        return pipes[0] if pipes else None
+
+    pipe = wait_for(get, a.timeout, a.interval)
+    sys.exit(report_pipeline(pipe, a.log_lines))
+
+
+# ---------------------------------------------------------------- CLI
+
+def build_parser():
+    p = argparse.ArgumentParser(prog="gl", description="Compact GitLab commands for the gitlab-kanban workflow.")
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    sub.add_parser("whoami", help="check the token and connection").set_defaults(fn=cmd_whoami)
+
+    s = sub.add_parser("stories", help="one line per story")
+    s.add_argument("--status", help="only this status (Open, To Do, Doing, Review, Blocked)")
+    s.add_argument("--all", action="store_true", help="include closed stories")
+    s.set_defaults(fn=cmd_stories)
+
+    st = sub.add_parser("story", help="work with one story").add_subparsers(dest="sub", required=True)
+    x = st.add_parser("show", help="title, status, unticked criteria")
+    x.add_argument("iid", type=int); x.add_argument("--full", action="store_true", help="print the whole description")
+    x.set_defaults(fn=cmd_story_show)
+    x = st.add_parser("status", help="print only the status word")
+    x.add_argument("iid", type=int); x.set_defaults(fn=cmd_story_status)
+    x = st.add_parser("move", help="change the board column, optionally with a comment")
+    x.add_argument("iid", type=int); x.add_argument("status"); x.add_argument("-m", "--message", help="comment text, - for stdin, @file")
+    x.set_defaults(fn=cmd_story_move)
+    x = st.add_parser("comment", help="add a comment")
+    x.add_argument("iid", type=int); x.add_argument("-m", "--message", required=True); x.set_defaults(fn=cmd_story_comment)
+    x = st.add_parser("tick", help="tick one acceptance criterion by a unique piece of its text")
+    x.add_argument("iid", type=int); x.add_argument("text", nargs="?", default="")
+    x.add_argument("--all", action="store_true", help="tick every unticked criterion"); x.set_defaults(fn=cmd_story_tick)
+    x = st.add_parser("close", help="post the review summary and close")
+    x.add_argument("iid", type=int); x.add_argument("-m", "--message", required=True); x.set_defaults(fn=cmd_story_close)
+    x = st.add_parser("create", help="create a story")
+    x.add_argument("--title", required=True); x.add_argument("--labels", help="e.g. feature,P2,M")
+    x.add_argument("--body", help="description text, - for stdin, @file"); x.add_argument("--status", help="initial column, e.g. 'To Do'")
+    x.set_defaults(fn=cmd_story_create)
+
+    m = sub.add_parser("mr", help="work with merge requests").add_subparsers(dest="sub", required=True)
+    x = m.add_parser("open", help="push the current branch and open an MR that Refs the story")
+    x.add_argument("--story", type=int, required=True); x.add_argument("--title"); x.add_argument("--draft", action="store_true")
+    x.add_argument("--branch"); x.add_argument("--target", default="main")
+    x.add_argument("--description", help="extra description, - for stdin, @file")
+    x.add_argument("--settle", type=float, default=3.0, help=argparse.SUPPRESS); x.set_defaults(fn=cmd_mr_open)
+    x = m.add_parser("ready", help="remove Draft so the full review runs")
+    x.add_argument("mr", type=int); x.set_defaults(fn=cmd_mr_ready)
+    for name, fn, hlp in (("wait", cmd_mr_wait, "wait for the pipeline on the MR's latest commit"),):
+        x = m.add_parser(name, help=hlp)
+        x.add_argument("mr", type=int)
+        x.add_argument("--timeout", type=int, default=1800); x.add_argument("--interval", type=int, default=15)
+        x.add_argument("--log-lines", type=int, default=40); x.set_defaults(fn=fn)
+    x = m.add_parser("findings", help="open review threads, compact")
+    x.add_argument("mr", type=int); x.add_argument("--all", action="store_true", help="include resolved threads")
+    x.add_argument("--chars", type=int, default=400, help="body characters to show per thread"); x.set_defaults(fn=cmd_mr_findings)
+    x = m.add_parser("reply", help="reply to a thread, optionally resolve it")
+    x.add_argument("mr", type=int); x.add_argument("thread"); x.add_argument("-m", "--message", required=True)
+    x.add_argument("--resolve", action="store_true"); x.set_defaults(fn=cmd_mr_reply)
+    x = m.add_parser("merge", help="merge if mergeable")
+    x.add_argument("mr", type=int); x.set_defaults(fn=cmd_mr_merge)
+
+    mn = sub.add_parser("main", help="the default branch").add_subparsers(dest="sub", required=True)
+    x = mn.add_parser("wait", help="wait for the pipeline on the default branch's latest commit")
+    x.add_argument("--ref"); x.add_argument("--sha")
+    x.add_argument("--timeout", type=int, default=1800); x.add_argument("--interval", type=int, default=15)
+    x.add_argument("--log-lines", type=int, default=40); x.set_defaults(fn=cmd_main_wait)
+    return p
+
+
+def main(argv=None):
+    args = build_parser().parse_args(argv)
+    try:
+        args.fn(args)
+    except GLError as err:
+        print(f"gl: {err}", file=sys.stderr)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

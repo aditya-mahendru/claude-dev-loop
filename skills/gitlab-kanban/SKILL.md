@@ -1,0 +1,51 @@
+---
+name: gitlab-kanban
+description: Work stories on Aditya's local GitLab board (http://127.0.0.1:8929) — move cards, branch, open MRs, handle Claude Reviewer findings, merge, verify and close — using the gl command. Use whenever work should be tracked on the board or a Workspace project is involved.
+---
+
+# GitLab Kanban workflow
+
+Work one story from the board to Closed: plan, branch, MR, review, merge, verify, close. All GitLab actions go through `gl` (in this skill's `scripts/`; `gl -h` lists commands). It returns a line or two per call, so the context stays small.
+
+## Rules
+
+- **One story per session.** Finish (or block) one story, then stop. The board holds the state, so nothing is lost.
+- **Always `gl`, never raw `curl`.** If `gl` can't do something, see `reference/api.md`.
+- **Draft until done.** Open the MR as a draft, mark it ready only when the story is complete and tests and pre-commit pass locally. That gives one full review instead of one per push.
+- **Batch fixes.** Fix every review finding, then push once.
+- **Don't research, ask.** Project decisions live in the project's `CLAUDE.md`. If something isn't there and you'd have to guess or look it up, move the story to Blocked with a comment saying exactly what you need.
+- **Never print the token.** No `echo $GITLAB_TOKEN`, `env` dumps or `set -x`.
+- Nothing is pushed to `main` directly; it's protected.
+
+## Start
+
+`gl whoami`. If it fails: GitLab isn't running or the token is missing; follow `reference/setup.md` and stop rather than work around it. Run everything from the project's repo folder.
+
+## The story loop
+
+1. **Read**: `gl story show N`. Unclear criteria, or a dependency not Closed (`gl stories`): Blocked.
+2. **Start**: `gl story move N Doing -m "Plan: …"` (2–4 lines). `git switch main && git pull`, then `git switch -c N-short-slug`.
+3. **Build**: small commits ending `Refs #N`. Run the project's tests and `pre-commit run --all-files` before every push. Tick criteria as they're met: `gl story tick N "unique words from the criterion"`.
+4. **Open the MR early, as a draft**: `gl mr open --story N --draft`. Later pushes: plain `git push`.
+5. **Ready for review**: when every criterion is met locally, `gl mr ready M`, then `gl mr wait M` (blocks until the pipeline ends; prints success, or the failed job's last 40 log lines).
+6. **Respond to the review**: `gl mr findings M`.
+   - **CRITICAL**: must be fixed; never resolve one without fixing the code. If you're certain it's wrong, reply with evidence and tell Aditya, but don't resolve it.
+   - **OPTIMIZATION / OPTIONAL**: fix it, or `gl mr reply M <thread> -m "reason" --resolve` with a genuine reason.
+   - Fix everything, push once, `gl mr wait M` again.
+7. **Merge**: `gl mr merge M` (only works when the pipeline is green, it's approved and all threads are resolved). Then `gl main wait`.
+8. **Verify and close**: `gl story move N Review`, check every criterion with evidence (tests, running it, the diff), then `gl story close N -m "summary: what changed, how each criterion was verified, MR !M, follow-ups"`. Create follow-up stories with `gl story create` instead of leaving loose ends. If a check fails: back to Doing, new branch and MR.
+
+**Blocked** at any point: `gl story move N Blocked -m "exactly what's needed and from whom"`, say so in the chat, and stop.
+
+## Board conventions
+
+Columns: Open → To Do → Doing → Review → Blocked → Closed (`gl story move` keeps exactly one status). Every story has one type (`feature` `bug` `chore` `spike`), one priority (`P1`–`P3`) and one size (`S` `M` `L`; split `L`). Criteria must be checkable: a test, a command, something visible.
+
+## More, only when needed
+
+- `reference/setup.md`: install, token, starting Docker, password reset
+- `reference/new-project.md`: creating a project, CI files, pinned versions
+- `reference/api.md`: raw API calls for anything `gl` doesn't cover
+- Unattended runs over several stories: `scripts/run-stories 6 7 8` (one fresh session per story; logs tokens to `token-usage.csv`)
+
+End of a session: one or two lines on what closed, what's in progress, what's blocked.
