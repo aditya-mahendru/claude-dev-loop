@@ -22,6 +22,9 @@
 #
 # After the first review, each run reviews only what changed since the last reviewed
 # commit (recorded in the summary comment), plus the files behind open critical threads.
+# MRs (or pushes) that touch only docs, images, lockfiles or generated files skip Claude, and
+# lockfiles and generated files are never in the diff. Add patterns per project with a
+# REVIEW_EXCLUDE variable, e.g. "*.generated.ts,fixtures/".
 
 claude-review:
   stage: review
@@ -63,7 +66,7 @@ claude-review:
     - SCOPE="$(python3 /tmp/post_review.py --prepare)"
     - |
       if [ "$SCOPE" = "skip" ]; then
-        echo "Nothing in the MR's files changed since the last review; skipping Claude."
+        echo "Nothing to review (docs/lockfiles/generated only, or no code changed since the last review); skipping Claude."
         python3 /tmp/post_review.py --unchanged
         exit 0
       fi

@@ -120,6 +120,7 @@ class Repo:
 
     def commit(self, files, msg):
         for name, text in files.items():
+            (self.path / name).parent.mkdir(parents=True, exist_ok=True)
             (self.path / name).write_text(text)
         self.git("add", "-A")
         self.git("commit", "-q", "--allow-empty", "-m", msg)
@@ -262,3 +263,76 @@ def test_criticals_still_fail_the_job(fake, repo):
     r = review(fake, repo, [{"category": "critical", "file": "a.py", "line": 1, "snippet": "a = 2",
                              "title": "bad", "body": "fix"}])
     assert r.returncode != 0 and not fake.approved
+
+
+# ---- R3: lockfiles, generated files and docs-only MRs
+
+def test_lockfiles_and_generated_files_left_out_of_diff(fake, repo):
+    repo.commit({"a.py": "a = 2\n", "package-lock.json": "{}\n", "dist/app.min.js": "x\n",
+                 "web/dist/bundle.js": "y\n", "api_pb2.py": "z\n"}, "work")
+    assert run(fake, repo, "--prepare").stdout.strip() == "review"
+    scope, patch, text = prepared(repo)
+    assert "+a = 2" in patch
+    for f in ("package-lock.json", "app.min.js", "bundle.js", "api_pb2.py"):
+        assert f not in patch
+    assert "package-lock.json" in scope["excluded"] and "package-lock.json" in text
+
+
+def test_review_exclude_variable_adds_patterns(fake, repo, monkeypatch):
+    repo.commit({"a.py": "a = 2\n", "fixtures/big.json": "{}\n", "x.generated.ts": "g\n"}, "work")
+    monkeypatch.setenv("REVIEW_EXCLUDE", "fixtures/, *.generated.ts")
+    run(fake, repo, "--prepare")
+    _, patch, _ = prepared(repo)
+    assert "+a = 2" in patch and "big.json" not in patch and "generated" not in patch
+
+
+@pytest.mark.parametrize("files", [
+    {"README.md": "docs\n", "docs/guide.rst": "x\n"},
+    {"poetry.lock": "x\n"},
+    {"CHANGELOG.md": "x\n", "uv.lock": "x\n", "img/logo.png": "x\n"},
+])
+def test_trivial_mr_skips_claude(fake, repo, files):
+    repo.commit(files, "docs")
+    assert run(fake, repo, "--prepare").stdout.strip() == "skip"
+    r = run(fake, repo, "--unchanged")
+    assert r.returncode == 0 and fake.approved
+    assert "nothing to review" in fake.notes[-1]["body"]
+    assert '"kind":"summary"' in fake.notes[-1]["body"]
+
+
+@pytest.mark.parametrize("files", [
+    {"CLAUDE.md": "new rule\n"},
+    {"requirements.txt": "flask==3.0.0\n"},
+    {"README.md": "x\n", "app.py": "print(1)\n"},
+])
+def test_these_still_get_reviewed(fake, repo, files):
+    repo.commit(files, "change")
+    assert run(fake, repo, "--prepare").stdout.strip() == "review"
+
+
+def test_docs_only_follow_up_push_skips(fake, repo):
+    first = repo.commit({"a.py": "a = 2\n"}, "code")
+    fake.add_summary(first)
+    repo.commit({"README.md": "explain\n"}, "docs")
+    assert run(fake, repo, "--prepare").stdout.strip() == "skip"
+    run(fake, repo, "--unchanged")
+    assert "no new changes" in fake.notes[-1]["body"]
+
+
+def test_docs_reviewed_alongside_code_in_follow_up(fake, repo):
+    first = repo.commit({"a.py": "a = 2\n"}, "code")
+    fake.add_summary(first)
+    repo.commit({"README.md": "explain\n", "a.py": "a = 3\n"}, "both")
+    run(fake, repo, "--prepare")
+    scope, patch, _ = prepared(repo)
+    assert scope["changed_files"] == ["README.md", "a.py"] and "+explain" in patch
+
+
+def test_trivial_skip_resolves_old_criticals(fake, repo):
+    repo.commit({"a.py": "a = 2\n"}, "code")
+    fake.add_summary(repo.head())
+    fake.add_thread({"cat": "critical", "file": "a.py", "line": 1, "title": "bad"})
+    repo.commit({"a.py": "a = 1\n", "README.md": "x\n"}, "revert code, keep docs")
+    assert run(fake, repo, "--prepare").stdout.strip() == "skip"
+    run(fake, repo, "--unchanged")
+    assert fake.discussions[0]["notes"][0]["resolved"] is True

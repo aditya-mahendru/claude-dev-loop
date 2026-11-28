@@ -4,15 +4,17 @@
   post_review.py --prepare          Decide the review scope and write Claude's inputs:
                                     .claude-review-diff.patch, .claude-review-threads.json,
                                     .claude-review-scope.json and .claude-review-scope.md.
-                                    Prints "review" or "skip" (nothing in the MR changed since
-                                    the last review).
+                                    Prints "review" or "skip".
+    - Skip: the MR touches only docs, images, lockfiles or generated files, or a follow-up push
+      changed nothing but those (CLAUDE.md always counts as code).
+    - Lockfiles and generated files are never put in the diff (extend with REVIEW_EXCLUDE).
     - Full review: the first review, a re-run on an already reviewed commit, or when the last
       reviewed commit is no longer in the branch's history (rebase, force push).
     - Follow-up review: only what changed in the MR's files since the last reviewed commit,
       plus the whole MR diff of every file behind an open critical thread, so those get
       re-checked. Any open critical thread without a file forces a full review.
   post_review.py --unchanged        Used after "skip": posts a short note, resolves critical threads
-                                    whose files the MR no longer changes, and approves.
+                                    on code the MR no longer changes, and approves.
   post_review.py --context          Print earlier review threads (status + author replies) as JSON,
                                     for Claude to read before reviewing.
   post_review.py .claude-review.json
@@ -27,6 +29,7 @@
     - Fails closed if the review file is missing or invalid.
 """
 
+import fnmatch
 import json
 import os
 import re
@@ -41,6 +44,24 @@ MR = f"/projects/{os.environ['CI_PROJECT_ID']}/merge_requests/{os.environ['CI_ME
 SHA = os.environ.get("CI_COMMIT_SHORT_SHA", "")
 FULL_SHA = os.environ.get("CI_COMMIT_SHA", "")
 SCOPE_FILE = ".claude-review-scope.json"
+
+# Never shown to Claude: lockfiles and generated files. Extra patterns, comma-separated, can be
+# added per project with the REVIEW_EXCLUDE CI variable (e.g. "*.generated.ts,fixtures/").
+# Patterns without "/" match the file name; "dir/" matches a directory anywhere in the path;
+# anything else matches the whole path.
+NOISE = [
+    "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb",
+    "poetry.lock", "Pipfile.lock", "uv.lock", "pdm.lock", "Cargo.lock", "go.sum",
+    "composer.lock", "Gemfile.lock", "packages.lock.json", "flake.lock",
+    "*.min.js", "*.min.css", "*.map", "*_pb2.py", "*_pb2_grpc.py", "*.pb.go", "*.snap",
+    "dist/", "build/", "node_modules/", "vendor/", "__snapshots__/",
+]
+# Reviewed alongside code, but an MR (or a follow-up push) touching only these isn't reviewed.
+NON_CODE = [
+    "*.md", "*.rst", "*.adoc", "docs/", "LICENSE", "LICENSE.*", "NOTICE", "AUTHORS", "CHANGELOG*",
+    "*.png", "*.jpg", "*.jpeg", "*.gif", "*.svg", "*.ico", "*.webp",
+]
+ALWAYS_CODE = ["CLAUDE.md"]  # the rules the reviewer enforces: changes to them get reviewed
 MARK_RE = re.compile(r"<!-- claude-review(?: (\{.*?\}))? -->")
 
 CATEGORIES = {
@@ -137,6 +158,29 @@ def git_files(*args):
     return [f for f in out.splitlines() if f] if code == 0 else []
 
 
+def matches(path, patterns):
+    name = path.rsplit("/", 1)[-1]
+    for pat in patterns:
+        if pat.endswith("/"):
+            if f"/{pat}" in f"/{path}":
+                return True
+        elif "/" in pat:
+            if fnmatch.fnmatchcase(path, pat):
+                return True
+        elif fnmatch.fnmatchcase(name, pat):
+            return True
+    return False
+
+
+def noise_patterns():
+    extra = [p.strip() for p in os.environ.get("REVIEW_EXCLUDE", "").split(",") if p.strip()]
+    return NOISE + extra
+
+
+def is_code(path):
+    return matches(path, ALWAYS_CODE) or not matches(path, NON_CODE)
+
+
 def last_reviewed_sha(me):
     """Commit of this bot's most recent completed review, read from its summary comment."""
     notes = paged(f"{MR}/notes?sort=desc&order_by=created_at")
@@ -154,10 +198,16 @@ def write(path, text):
 
 def choose_scope(me, threads, target, head):
     mr_range = f"origin/{target}...HEAD"
-    mr_files = git_files(mr_range)
-    last = last_reviewed_sha(me)
+    noise = noise_patterns()
+    all_files = git_files(mr_range)
+    mr_files = [f for f in all_files if not matches(f, noise)]
+    excluded = sorted(set(all_files) - set(mr_files))
     open_crit = [t for t in threads if t["category"] == "critical" and not t["resolved"]]
 
+    if not any(is_code(f) for f in mr_files):
+        return {"mode": "trivial", "base": None, "files": all_files, "excluded": excluded}, ""
+
+    last = last_reviewed_sha(me)
     reason = None
     if not last:
         reason = "first review"
@@ -168,12 +218,14 @@ def choose_scope(me, threads, target, head):
     elif any(not t["file"] for t in open_crit):
         reason = "an open critical finding isn't tied to a file"
     if reason:
-        return {"mode": "full", "reason": reason, "base": None}, git("diff", mr_range)[1]
+        scope = {"mode": "full", "reason": reason, "base": None, "excluded": excluded}
+        return scope, git("diff", mr_range, "--", *mr_files)[1]
 
     crit_files = sorted({t["file"] for t in open_crit} & set(mr_files))
     changed = sorted((set(git_files(last, "HEAD")) & set(mr_files)) - set(crit_files))
-    scope = {"mode": "incremental", "base": last, "changed_files": changed, "critical_files": crit_files}
-    if not changed and not crit_files:
+    scope = {"mode": "incremental", "base": last, "changed_files": changed, "critical_files": crit_files,
+             "excluded": excluded}
+    if not any(is_code(f) for f in changed) and not crit_files:
         return dict(scope, mode="unchanged"), ""
     patch = ""
     if crit_files:
@@ -184,8 +236,12 @@ def choose_scope(me, threads, target, head):
 
 
 def scope_text(scope):
+    note = ""
+    if scope.get("excluded"):
+        note = ("Left out of the diff as lockfiles or generated files (don't review them): "
+                + ", ".join(scope["excluded"]) + ".\n")
     if scope["mode"] == "full":
-        return f"Full review ({scope['reason']}): the diff is the whole merge request.\n"
+        return f"Full review ({scope['reason']}): the diff is the whole merge request.\n" + note
     lines = [
         f"Follow-up review. You already reviewed this MR up to commit {scope['base'][:12]}.",
         "The diff holds only what changed since then, in the MR's files: "
@@ -194,7 +250,7 @@ def scope_text(scope):
     if scope["critical_files"]:
         lines.append("It also holds the whole MR diff of the files behind open critical threads, so you can "
                      "re-check them: " + ", ".join(scope["critical_files"]) + ".")
-    return "\n".join(lines) + "\n"
+    return "\n".join(lines) + "\n" + note
 
 
 def prepare():
@@ -206,8 +262,9 @@ def prepare():
     scope, patch = choose_scope(me, threads, target, head)
     write(SCOPE_FILE, json.dumps(scope))
     write(".claude-review-diff.patch", patch)
-    write(".claude-review-scope.md", scope_text(scope) if scope["mode"] != "unchanged" else "")
-    if scope["mode"] == "unchanged":
+    skip = scope["mode"] in ("unchanged", "trivial")
+    write(".claude-review-scope.md", "" if skip else scope_text(scope))
+    if skip:
         print("skip")
     else:
         print("review")
@@ -227,21 +284,27 @@ def read_scope():
 
 
 def unchanged():
+    """After a skip: close critical threads the MR no longer touches, note why, approve."""
     me = whoami()
     scope = read_scope() or {}
+    trivial = scope.get("mode") == "trivial"
     for t in bot_threads(me):
         if t["category"] == "critical" and not t["resolved"]:
+            what = f"changes `{t['file']}`" if t["file"] else "changes any code"
             call("POST", f"{MR}/discussions/{t['thread_id']}/notes",
-                 {"body": f"✅ This merge request no longer changes `{t['file']}` as of {SHA}."})
+                 {"body": f"✅ This merge request no longer {what} as of {SHA}."})
             call("PUT", f"{MR}/discussions/{t['thread_id']}", {"resolved": True})
-    base = (scope.get("base") or "")[:8]
+    if trivial:
+        title = "## ✅ Claude review: nothing to review"
+        text = ("This merge request only changes documentation, lockfiles or generated files, "
+                "so Claude didn't review it.")
+    else:
+        base = (scope.get("base") or "")[:8]
+        title = "## ✅ Claude review: no new changes to review"
+        text = (f"Nothing in this merge request's code changed since the last review ({base}), "
+                "so that review stands.")
     call("POST", f"{MR}/notes", {"body": "\n".join([
-        summary_marker(scope),
-        "## ✅ Claude review: no new changes to review",
-        "",
-        f"Nothing in this merge request's files changed since the last review ({base}), so that review stands.",
-        "",
-        f"<sub>Reviewed commit {SHA}</sub>",
+        summary_marker(scope), title, "", text, "", f"<sub>Reviewed commit {SHA}</sub>",
     ])})
     status, resp = call("POST", f"{MR}/approve")
     print("Approved" if status in (200, 201) else f"Approve returned {status}: {resp}")
