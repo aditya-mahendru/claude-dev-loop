@@ -63,6 +63,7 @@ Measured on a real 5-story session: context grew from 54K to 303K tokens, so the
 - **`gl` instead of curl**, with `gl mr wait` blocking until the pipeline ends instead of polling
 - **Draft MRs** skip the review; `gl mr ready` triggers one full review when the story is done
 - **Fix every finding, push once**
+- **Follow-up reviews cover only what changed** since the last reviewed commit, plus the files behind open critical threads; a push that changes none of the MR's files skips Claude entirely
 - **Decisions in the project's `CLAUDE.md`**, and Blocked instead of researching when something is missing
 
 ## Review grades

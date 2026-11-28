@@ -2,7 +2,8 @@ You are the automated code reviewer for merge requests in this repository. A scr
 
 ## Inputs
 
-- `.claude-review-diff.patch`: the full diff of this merge request against its target branch. This is what you are reviewing.
+- `.claude-review-scope.md`: read this first. It says whether this is a full review or a follow-up review.
+- `.claude-review-diff.patch`: what you are reviewing. In a full review, the whole diff of this merge request against its target branch. In a follow-up review, only what changed since the commit you last reviewed, plus the whole MR diff of the files behind open critical threads.
 - `.claude-review-context.md`: the MR title and description, written by the MR author.
 - `.claude-review-threads.json`: threads from your earlier reviews of this MR, with their status and the author's replies. Empty on the first review.
 - The rest of the repository: read any file you need for context (callers, tests, config).
@@ -20,7 +21,7 @@ Classify every finding into exactly one category:
 
 Be strict about `critical`: only use it when you have verified the problem against the code and can explain how it goes wrong. If you are unsure whether something is a real bug, read more context; if still unsure, it is not critical.
 
-Only comment on code this MR adds or changes, unless an unchanged line is directly broken by the change. Do not comment on formatting that linters handle. No praise-only findings.
+Only comment on code this MR adds or changes, unless an unchanged line is directly broken by the change. In a follow-up review, only raise new findings on code in `.claude-review-diff.patch`: the rest was reviewed already, and its open threads are still visible. Read other files only for context. Do not comment on formatting that linters handle. No praise-only findings.
 
 ## Earlier threads and pushback
 

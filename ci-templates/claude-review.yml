@@ -9,7 +9,7 @@
 #
 # Needs (group-level CI/CD variables on Workspace):
 #   GITLAB_REVIEW_TOKEN  Claude Reviewer bot token (already set)
-#   ANTHROPIC_API_KEY    Claude API key, masked  (or CLAUDE_CODE_OAUTH_TOKEN)
+#   CLAUDE_CODE_OAUTH_TOKEN  from `claude setup-token`, masked  (or ANTHROPIC_API_KEY)
 # The job is skipped until a Claude credential exists, and on Draft MRs.
 #
 # Findings are classified as:
@@ -19,6 +19,9 @@
 #   Optimization     performance improvements; author may fix or reply and resolve.
 #   Optional         nice to have; author may fix or reply and resolve.
 # MRs with no critical findings are approved by the Claude Reviewer bot.
+#
+# After the first review, each run reviews only what changed since the last reviewed
+# commit (recorded in the summary comment), plus the files behind open critical threads.
 
 claude-review:
   stage: review
@@ -54,10 +57,16 @@ claude-review:
       "$GITLAB_API_URL/projects/$TEMPLATES_PROJECT/repository/files/scripts%2Fpost_review.py/raw?ref=main"
   script:
     - git fetch -q origin "$CI_MERGE_REQUEST_TARGET_BRANCH_NAME"
-    - git diff "origin/$CI_MERGE_REQUEST_TARGET_BRANCH_NAME...HEAD" > .claude-review-diff.patch
     - printf '# %s\n\n%s\n' "$CI_MERGE_REQUEST_TITLE" "${CI_MERGE_REQUEST_DESCRIPTION:-(no description)}" > .claude-review-context.md
-    - python3 /tmp/post_review.py --context > .claude-review-threads.json
-    - echo "Diff size $(wc -l < .claude-review-diff.patch) lines"
+    # Full review the first time; after that only what changed since the last reviewed commit,
+    # plus the files behind open critical threads (see --prepare in post_review.py).
+    - SCOPE="$(python3 /tmp/post_review.py --prepare)"
+    - |
+      if [ "$SCOPE" = "skip" ]; then
+        echo "Nothing in the MR's files changed since the last review; skipping Claude."
+        python3 /tmp/post_review.py --unchanged
+        exit 0
+      fi
     # Read-only tools plus Write (for the result file only); no shell, no network.
     - >
       claude -p "$(cat /tmp/review-prompt.md)"

@@ -1,6 +1,18 @@
 #!/usr/bin/env python3
 """Claude MR review <-> GitLab.
 
+  post_review.py --prepare          Decide the review scope and write Claude's inputs:
+                                    .claude-review-diff.patch, .claude-review-threads.json,
+                                    .claude-review-scope.json and .claude-review-scope.md.
+                                    Prints "review" or "skip" (nothing in the MR changed since
+                                    the last review).
+    - Full review: the first review, a re-run on an already reviewed commit, or when the last
+      reviewed commit is no longer in the branch's history (rebase, force push).
+    - Follow-up review: only what changed in the MR's files since the last reviewed commit,
+      plus the whole MR diff of every file behind an open critical thread, so those get
+      re-checked. Any open critical thread without a file forces a full review.
+  post_review.py --unchanged        Used after "skip": posts a short note, resolves critical threads
+                                    whose files the MR no longer changes, and approves.
   post_review.py --context          Print earlier review threads (status + author replies) as JSON,
                                     for Claude to read before reviewing.
   post_review.py .claude-review.json
@@ -18,6 +30,7 @@
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -26,6 +39,8 @@ API = os.environ.get("GITLAB_API_URL", "http://gitlab:8929/api/v4").rstrip("/")
 TOKEN = os.environ["GITLAB_REVIEW_TOKEN"]
 MR = f"/projects/{os.environ['CI_PROJECT_ID']}/merge_requests/{os.environ['CI_MERGE_REQUEST_IID']}"
 SHA = os.environ.get("CI_COMMIT_SHORT_SHA", "")
+FULL_SHA = os.environ.get("CI_COMMIT_SHA", "")
+SCOPE_FILE = ".claude-review-scope.json"
 MARK_RE = re.compile(r"<!-- claude-review(?: (\{.*?\}))? -->")
 
 CATEGORIES = {
@@ -110,6 +125,126 @@ def bot_threads(me):
             ],
         })
     return threads
+
+
+def git(*args):
+    res = subprocess.run(["git", *args], capture_output=True, text=True)
+    return res.returncode, res.stdout
+
+
+def git_files(*args):
+    code, out = git("diff", "--name-only", *args)
+    return [f for f in out.splitlines() if f] if code == 0 else []
+
+
+def last_reviewed_sha(me):
+    """Commit of this bot's most recent completed review, read from its summary comment."""
+    notes = paged(f"{MR}/notes?sort=desc&order_by=created_at")
+    for n in sorted(notes, key=lambda n: n.get("created_at") or "", reverse=True):
+        meta = parse_meta(n.get("body"))
+        if n.get("author", {}).get("id") == me["id"] and meta and meta.get("kind") == "summary" and meta.get("sha"):
+            return meta["sha"]
+    return None
+
+
+def write(path, text):
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+
+
+def choose_scope(me, threads, target, head):
+    mr_range = f"origin/{target}...HEAD"
+    mr_files = git_files(mr_range)
+    last = last_reviewed_sha(me)
+    open_crit = [t for t in threads if t["category"] == "critical" and not t["resolved"]]
+
+    reason = None
+    if not last:
+        reason = "first review"
+    elif last == head:
+        reason = "re-run on an already reviewed commit"
+    elif git("merge-base", "--is-ancestor", last, "HEAD")[0] != 0:
+        reason = "last reviewed commit is no longer in this branch (rebase or force push)"
+    elif any(not t["file"] for t in open_crit):
+        reason = "an open critical finding isn't tied to a file"
+    if reason:
+        return {"mode": "full", "reason": reason, "base": None}, git("diff", mr_range)[1]
+
+    crit_files = sorted({t["file"] for t in open_crit} & set(mr_files))
+    changed = sorted((set(git_files(last, "HEAD")) & set(mr_files)) - set(crit_files))
+    scope = {"mode": "incremental", "base": last, "changed_files": changed, "critical_files": crit_files}
+    if not changed and not crit_files:
+        return dict(scope, mode="unchanged"), ""
+    patch = ""
+    if crit_files:
+        patch += git("diff", mr_range, "--", *crit_files)[1]
+    if changed:
+        patch += git("diff", last, "HEAD", "--", *changed)[1]
+    return scope, patch
+
+
+def scope_text(scope):
+    if scope["mode"] == "full":
+        return f"Full review ({scope['reason']}): the diff is the whole merge request.\n"
+    lines = [
+        f"Follow-up review. You already reviewed this MR up to commit {scope['base'][:12]}.",
+        "The diff holds only what changed since then, in the MR's files: "
+        + (", ".join(scope["changed_files"]) or "none") + ".",
+    ]
+    if scope["critical_files"]:
+        lines.append("It also holds the whole MR diff of the files behind open critical threads, so you can "
+                     "re-check them: " + ", ".join(scope["critical_files"]) + ".")
+    return "\n".join(lines) + "\n"
+
+
+def prepare():
+    me = whoami()
+    threads = bot_threads(me)
+    write(".claude-review-threads.json", json.dumps(threads, indent=2))
+    target = os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
+    head = FULL_SHA or git("rev-parse", "HEAD")[1].strip()
+    scope, patch = choose_scope(me, threads, target, head)
+    write(SCOPE_FILE, json.dumps(scope))
+    write(".claude-review-diff.patch", patch)
+    write(".claude-review-scope.md", scope_text(scope) if scope["mode"] != "unchanged" else "")
+    if scope["mode"] == "unchanged":
+        print("skip")
+    else:
+        print("review")
+        print(f"{scope['mode']} review, diff {patch.count(chr(10))} lines", file=sys.stderr)
+
+
+def summary_marker(scope):
+    return marker({"kind": "summary", "sha": FULL_SHA, "base": (scope or {}).get("base")})
+
+
+def read_scope():
+    try:
+        with open(SCOPE_FILE) as fh:
+            return json.load(fh)
+    except (OSError, json.JSONDecodeError):
+        return None
+
+
+def unchanged():
+    me = whoami()
+    scope = read_scope() or {}
+    for t in bot_threads(me):
+        if t["category"] == "critical" and not t["resolved"]:
+            call("POST", f"{MR}/discussions/{t['thread_id']}/notes",
+                 {"body": f"✅ This merge request no longer changes `{t['file']}` as of {SHA}."})
+            call("PUT", f"{MR}/discussions/{t['thread_id']}", {"resolved": True})
+    base = (scope.get("base") or "")[:8]
+    call("POST", f"{MR}/notes", {"body": "\n".join([
+        summary_marker(scope),
+        "## ✅ Claude review: no new changes to review",
+        "",
+        f"Nothing in this merge request's files changed since the last review ({base}), so that review stands.",
+        "",
+        f"<sub>Reviewed commit {SHA}</sub>",
+    ])})
+    status, resp = call("POST", f"{MR}/approve")
+    print("Approved" if status in (200, 201) else f"Approve returned {status}: {resp}")
 
 
 def location(f):
@@ -223,8 +358,9 @@ def post(path):
         groups[f["category"]].append(f)
 
     critical = groups["critical"]
+    scope = read_scope()
     lines = [
-        marker({}),
+        summary_marker(scope),
         "## 🔴 Claude review: changes required" if critical else "## ✅ Claude review: approved",
         "",
         review.get("summary", ""),
@@ -240,7 +376,10 @@ def post(path):
             lines += [f"- **{f.get('title', '')}**{location(f)}" for f in items]
     if not any(groups.values()):
         lines += ["", "No new findings."]
-    lines += ["", f"<sub>Reviewed commit {SHA}</sub>"]
+    if scope and scope.get("mode") == "incremental":
+        lines += ["", f"<sub>Reviewed commit {SHA}: changes since {scope['base'][:8]}</sub>"]
+    else:
+        lines += ["", f"<sub>Reviewed commit {SHA}</sub>"]
     call("POST", f"{MR}/notes", {"body": "\n".join(lines)})
 
     if critical:
@@ -251,8 +390,13 @@ def post(path):
 
 
 def main():
-    if len(sys.argv) > 1 and sys.argv[1] == "--context":
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    if arg == "--context":
         print(json.dumps(bot_threads(whoami()), indent=2))
+    elif arg == "--prepare":
+        prepare()
+    elif arg == "--unchanged":
+        unchanged()
     else:
         post(sys.argv[1] if len(sys.argv) > 1 else ".claude-review.json")
 
