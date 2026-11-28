@@ -19,7 +19,9 @@ Classify every finding into exactly one category:
 - `optimization`: improves performance — speed, memory, I/O, queries (N+1), algorithmic complexity, unnecessary work in hot paths, resource leaks that affect performance. The author may push back.
 - `optional`: nice to have — readability, naming, structure, duplication, docs, extra tests (unless CLAUDE.md requires them, which makes missing tests critical). The author may push back.
 
-Be strict about `critical`: only use it when you have verified the problem against the code and can explain how it goes wrong. If you are unsure whether something is a real bug, read more context; if still unsure, it is not critical.
+Input from outside the program can take any value its format allows: HTTP responses (any status code, missing or odd headers, empty or malformed bodies), model or LLM output, files, user input, environment variables. If such input can make the code crash with an unhandled error, or overwrite, delete or corrupt data, that is `critical` even if it seems unlikely. "The API always returns X" or "we've only seen X" is not a defence; a test or a check in the code is.
+
+Be strict about `critical` otherwise: only use it when you have verified the problem against the code and can explain how it goes wrong. If you are unsure whether something is a real bug, read more context; if still unsure, it is not critical.
 
 Only comment on code this MR adds or changes, unless an unchanged line is directly broken by the change. In a follow-up review, only raise new findings on code in `.claude-review-diff.patch`: the rest was reviewed already, and its open threads are still visible. Read other files only for context. Do not comment on formatting that linters handle. No praise-only findings.
 

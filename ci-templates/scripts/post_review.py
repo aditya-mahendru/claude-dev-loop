@@ -11,6 +11,8 @@
     - Model: REVIEW_MODEL_SMALL (default sonnet) up to REVIEW_SMALL_DIFF_LINES changed lines
       (default 400), else REVIEW_MODEL_LARGE (default opus); REVIEW_MODEL forces one model.
       Written to .claude-review-model.
+    - Turn cap: REVIEW_MAX_TURNS (default 15) for small diffs, REVIEW_MAX_TURNS_LARGE (default 25)
+      above the threshold. Written to .claude-review-turns.
     - Full review: the first review, a re-run on an already reviewed commit, or when the last
       reviewed commit is no longer in the branch's history (rebase, force push).
     - Follow-up review: only what changed in the MR's files since the last reviewed commit,
@@ -276,6 +278,17 @@ def pick_model(size):
     return os.environ.get("REVIEW_MODEL_LARGE", "").strip() or "opus"
 
 
+def pick_turns(size):
+    """Turn cap: small diffs need few turns; a cut-off review fails closed, so large ones get more."""
+    def num(name, default):
+        try:
+            return int(os.environ.get(name, default))
+        except ValueError:
+            return default
+    small = size <= num("REVIEW_SMALL_DIFF_LINES", 400)
+    return num("REVIEW_MAX_TURNS", 15) if small else num("REVIEW_MAX_TURNS_LARGE", 25)
+
+
 def prepare():
     me = whoami()
     threads = bot_threads(me)
@@ -285,8 +298,10 @@ def prepare():
     scope, patch = choose_scope(me, threads, target, head)
     scope["changed_lines"] = changed_lines(patch)
     scope["model"] = pick_model(scope["changed_lines"])
+    scope["max_turns"] = pick_turns(scope["changed_lines"])
     write(SCOPE_FILE, json.dumps(scope))
     write(".claude-review-model", scope["model"] + "\n")
+    write(".claude-review-turns", f"{scope['max_turns']}\n")
     write(".claude-review-diff.patch", patch)
     skip = scope["mode"] in ("unchanged", "trivial")
     write(".claude-review-scope.md", "" if skip else scope_text(scope))
@@ -294,7 +309,8 @@ def prepare():
         print("skip")
     else:
         print("review")
-        print(f"{scope['mode']} review, {scope['changed_lines']} changed lines, model {scope['model']}", file=sys.stderr)
+        print(f"{scope['mode']} review, {scope['changed_lines']} changed lines, "
+              f"model {scope['model']}, max {scope['max_turns']} turns", file=sys.stderr)
 
 
 def summary_marker(scope):

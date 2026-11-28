@@ -379,3 +379,19 @@ def test_summary_shows_model(fake, repo, monkeypatch):
     model_for(fake, repo, monkeypatch, 10)
     review(fake, repo)
     assert "11 changed lines, sonnet" in fake.notes[-1]["body"]
+
+
+# ---- R4: turn cap by diff size
+
+def test_turn_cap_small_and_large(fake, repo, monkeypatch):
+    scope, _ = model_for(fake, repo, monkeypatch, 50)
+    assert scope["max_turns"] == 15 and (repo.path / ".claude-review-turns").read_text().strip() == "15"
+
+
+def test_turn_cap_large_diff(fake, repo, monkeypatch):
+    assert model_for(fake, repo, monkeypatch, 450)[0]["max_turns"] == 25
+
+
+def test_turn_cap_configurable(fake, repo, monkeypatch):
+    scope, _ = model_for(fake, repo, monkeypatch, 50, REVIEW_MAX_TURNS="10")
+    assert scope["max_turns"] == 10
