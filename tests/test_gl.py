@@ -103,7 +103,8 @@ class FakeGitLab:
                 return 200, self.discussions.get(mr["iid"], [])
             if tail == ["merge"]:
                 mr["state"] = "merged"
-                return 200, {"merge_commit_sha": "deadbeefcafe"}
+                self.merge_body = body
+                return 200, {"merge_commit_sha": "deadbeefcafe", "squash_commit_sha": "5a5a5a5a5a"}
             if len(tail) == 3 and tail[0] == "discussions" and tail[2] == "notes":
                 d = next(d for d in self.discussions[mr["iid"]] if d["id"] == tail[1])
                 d["notes"].append({"body": body["body"], "author": {"username": "aditya"}, "system": False})
@@ -374,8 +375,12 @@ def test_merge_only_when_mergeable(fake):
     code, out = run("mr", "merge", "1")
     assert code == 1 and "not mergeable yet: discussions_not_resolved" in out
     fake.mrs[1]["detailed_merge_status"] = "mergeable"
+    fake.mrs[1]["title"] = "Parse sizes"
+    fake.mrs[1]["description"] = "Does things.\n\nRefs #7"
     code, out = run("mr", "merge", "1")
-    assert code == 0 and "merged as deadbeef" in out
+    assert code == 0 and "squashed and merged as 5a5a5a5a" in out
+    assert fake.merge_body == {"should_remove_source_branch": True, "squash": True,
+                               "squash_commit_message": "Parse sizes\n\nRefs #7"}
 
 
 def test_main_wait(fake):

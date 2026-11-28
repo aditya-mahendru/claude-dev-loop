@@ -406,8 +406,14 @@ def cmd_mr_merge(a):
     status = mr.get("detailed_merge_status")
     if status != "mergeable":
         raise GLError(f"!{a.mr} is not mergeable yet: {status}")
-    res = api("PUT", f"{P()}/merge_requests/{a.mr}/merge", {"should_remove_source_branch": True})
-    out(f"!{a.mr} merged as {(res.get('merge_commit_sha') or res.get('sha') or '')[:8]}")
+    # One squashed commit per MR, titled after the MR and pointing at its story.
+    refs = re.findall(r"(?:Refs|Closes|Fixes) #\d+", mr.get("description") or "")
+    message = mr["title"] + (f"\n\n{' '.join(dict.fromkeys(refs))}" if refs else "")
+    res = api("PUT", f"{P()}/merge_requests/{a.mr}/merge", {
+        "should_remove_source_branch": True, "squash": True, "squash_commit_message": message,
+    })
+    sha = res.get("squash_commit_sha") or res.get("merge_commit_sha") or res.get("sha") or ""
+    out(f"!{a.mr} squashed and merged as {sha[:8]}; source branch deleted")
 
 
 def cmd_main_wait(a):
@@ -476,7 +482,7 @@ def build_parser():
     x = m.add_parser("reply", help="reply to a thread, optionally resolve it")
     x.add_argument("mr", type=int); x.add_argument("thread"); x.add_argument("-m", "--message", required=True)
     x.add_argument("--resolve", action="store_true"); x.set_defaults(fn=cmd_mr_reply)
-    x = m.add_parser("merge", help="merge if mergeable")
+    x = m.add_parser("merge", help="squash and merge if mergeable, deleting the branch")
     x.add_argument("mr", type=int); x.set_defaults(fn=cmd_mr_merge)
 
     mn = sub.add_parser("main", help="the default branch").add_subparsers(dest="sub", required=True)

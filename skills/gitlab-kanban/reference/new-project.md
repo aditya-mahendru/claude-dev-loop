@@ -4,7 +4,7 @@
 
 1. Ask Aditya where projects live locally if unknown (e.g. `~/Projects`).
 2. Create it (see `api.md` for the call): `POST /projects` with `name`, `path`, `namespace_id: 3`, `initialize_with_readme: true`, `visibility: "private"`.
-3. Merge gates: `PUT /projects/:id` with `only_allow_merge_if_pipeline_succeeds: true`, `only_allow_merge_if_all_discussions_are_resolved: true`, `remove_source_branch_after_merge: true`.
+3. Merge gates: `PUT /projects/:id` with `only_allow_merge_if_pipeline_succeeds: true`, `only_allow_merge_if_all_discussions_are_resolved: true`, `remove_source_branch_after_merge: true`, `squash_option: "always"` (one commit per MR on `main`).
 4. `git clone http://127.0.0.1:8929/workspace/<path>.git`, `cd` into it, `git switch -c setup`, and add:
    - `.gitlab/issue_templates/Story.md` (template below)
    - `.gitlab-ci.yml` and `.pre-commit-config.yaml` from `project-template/` in this repo (or from `workspace/sandbox`)

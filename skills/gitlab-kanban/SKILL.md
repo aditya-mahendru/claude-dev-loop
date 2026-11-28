@@ -32,7 +32,7 @@ Work one story from the board to Closed: plan, branch, MR, review, merge, verify
    - **CRITICAL**: must be fixed; never resolve one without fixing the code. If you're certain it's wrong, reply with evidence and tell Aditya, but don't resolve it.
    - **OPTIMIZATION / OPTIONAL**: fix it, or `gl mr reply M <thread> -m "reason" --resolve` with a genuine reason.
    - Fix everything, push once, `gl mr wait M` again.
-7. **Merge**: `gl mr merge M` (only works when the pipeline is green, it's approved and all threads are resolved). Then `gl main wait`.
+7. **Merge**: `gl mr merge M` squashes the MR into one commit and deletes the branch (only works when the pipeline is green, it's approved and all threads are resolved). Then `gl main wait`.
 8. **Verify and close**: `gl story move N Review`, check every criterion with evidence (tests, running it, the diff), then `gl story close N -m "summary: what changed, how each criterion was verified, MR !M, follow-ups"`. Create follow-up stories with `gl story create` instead of leaving loose ends. If a check fails: back to Doing, new branch and MR.
 
 **Blocked** at any point: `gl story move N Blocked -m "exactly what's needed and from whom"`, say so in the chat, and stop.
