@@ -8,6 +8,9 @@
     - Skip: the MR touches only docs, images, lockfiles or generated files, or a follow-up push
       changed nothing but those (CLAUDE.md always counts as code).
     - Lockfiles and generated files are never put in the diff (extend with REVIEW_EXCLUDE).
+    - Model: REVIEW_MODEL_SMALL (default sonnet) up to REVIEW_SMALL_DIFF_LINES changed lines
+      (default 400), else REVIEW_MODEL_LARGE (default opus); REVIEW_MODEL forces one model.
+      Written to .claude-review-model.
     - Full review: the first review, a re-run on an already reviewed commit, or when the last
       reviewed commit is no longer in the branch's history (rebase, force push).
     - Follow-up review: only what changed in the MR's files since the last reviewed commit,
@@ -253,6 +256,26 @@ def scope_text(scope):
     return "\n".join(lines) + "\n" + note
 
 
+def changed_lines(patch):
+    """Added plus removed lines, not counting file headers."""
+    return sum(1 for ln in patch.splitlines()
+               if ln[:1] in "+-" and not ln.startswith(("+++ ", "--- ")))
+
+
+def pick_model(size):
+    """Smaller model for small diffs. REVIEW_MODEL forces one model for every review."""
+    forced = os.environ.get("REVIEW_MODEL", "").strip()
+    if forced:
+        return forced
+    try:
+        limit = int(os.environ.get("REVIEW_SMALL_DIFF_LINES", "400"))
+    except ValueError:
+        limit = 400
+    if size <= limit:
+        return os.environ.get("REVIEW_MODEL_SMALL", "").strip() or "sonnet"
+    return os.environ.get("REVIEW_MODEL_LARGE", "").strip() or "opus"
+
+
 def prepare():
     me = whoami()
     threads = bot_threads(me)
@@ -260,7 +283,10 @@ def prepare():
     target = os.environ.get("CI_MERGE_REQUEST_TARGET_BRANCH_NAME", "main")
     head = FULL_SHA or git("rev-parse", "HEAD")[1].strip()
     scope, patch = choose_scope(me, threads, target, head)
+    scope["changed_lines"] = changed_lines(patch)
+    scope["model"] = pick_model(scope["changed_lines"])
     write(SCOPE_FILE, json.dumps(scope))
+    write(".claude-review-model", scope["model"] + "\n")
     write(".claude-review-diff.patch", patch)
     skip = scope["mode"] in ("unchanged", "trivial")
     write(".claude-review-scope.md", "" if skip else scope_text(scope))
@@ -268,7 +294,7 @@ def prepare():
         print("skip")
     else:
         print("review")
-        print(f"{scope['mode']} review, diff {patch.count(chr(10))} lines", file=sys.stderr)
+        print(f"{scope['mode']} review, {scope['changed_lines']} changed lines, model {scope['model']}", file=sys.stderr)
 
 
 def summary_marker(scope):
@@ -439,10 +465,11 @@ def post(path):
             lines += [f"- **{f.get('title', '')}**{location(f)}" for f in items]
     if not any(groups.values()):
         lines += ["", "No new findings."]
+    model = f" · {scope['changed_lines']} changed lines, {scope['model']}" if scope and scope.get("model") else ""
     if scope and scope.get("mode") == "incremental":
-        lines += ["", f"<sub>Reviewed commit {SHA}: changes since {scope['base'][:8]}</sub>"]
+        lines += ["", f"<sub>Reviewed commit {SHA}: changes since {scope['base'][:8]}{model}</sub>"]
     else:
-        lines += ["", f"<sub>Reviewed commit {SHA}</sub>"]
+        lines += ["", f"<sub>Reviewed commit {SHA}{model}</sub>"]
     call("POST", f"{MR}/notes", {"body": "\n".join(lines)})
 
     if critical:

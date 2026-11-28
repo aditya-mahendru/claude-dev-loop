@@ -65,6 +65,7 @@ Measured on a real 5-story session: context grew from 54K to 303K tokens, so the
 - **Fix every finding, push once**
 - **Follow-up reviews cover only what changed** since the last reviewed commit, plus the files behind open critical threads; a push that changes none of the MR's files skips Claude entirely
 - **Trivial MRs aren't reviewed**: an MR (or push) touching only docs, images, lockfiles or generated files skips Claude, and lockfiles and generated files never reach the diff
+- **Sonnet for small diffs**: up to 400 changed lines the reviewer runs on Sonnet, larger diffs on Opus (`REVIEW_SMALL_DIFF_LINES`, `REVIEW_MODEL_SMALL`, `REVIEW_MODEL_LARGE`, or `REVIEW_MODEL` to force one)
 - **Decisions in the project's `CLAUDE.md`**, and Blocked instead of researching when something is missing
 
 ## Review grades

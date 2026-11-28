@@ -336,3 +336,46 @@ def test_trivial_skip_resolves_old_criticals(fake, repo):
     assert run(fake, repo, "--prepare").stdout.strip() == "skip"
     run(fake, repo, "--unchanged")
     assert fake.discussions[0]["notes"][0]["resolved"] is True
+
+
+# ---- R5: model by diff size
+
+def model_for(fake, repo, monkeypatch, n_lines, **env):
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    repo.commit({"a.py": "".join(f"x{i} = {i}\n" for i in range(n_lines))}, "work")
+    run(fake, repo, "--prepare")
+    scope, _, _ = prepared(repo)
+    return scope, (repo.path / ".claude-review-model").read_text().strip()
+
+
+def test_small_diff_uses_sonnet(fake, repo, monkeypatch):
+    scope, model = model_for(fake, repo, monkeypatch, 50)
+    assert model == "sonnet" and scope["changed_lines"] == 51  # 50 added + the removed "a = 1"
+
+
+def test_large_diff_uses_opus(fake, repo, monkeypatch):
+    assert model_for(fake, repo, monkeypatch, 450)[1] == "opus"
+
+
+def test_threshold_and_models_configurable(fake, repo, monkeypatch):
+    _, model = model_for(fake, repo, monkeypatch, 50, REVIEW_SMALL_DIFF_LINES="20",
+                         REVIEW_MODEL_LARGE="claude-opus-5-5")
+    assert model == "claude-opus-5-5"
+
+
+def test_review_model_forces_one_model(fake, repo, monkeypatch):
+    assert model_for(fake, repo, monkeypatch, 450, REVIEW_MODEL="sonnet")[1] == "sonnet"
+
+
+def test_lockfile_lines_dont_count(fake, repo):
+    repo.commit({"a.py": "a = 2\n", "package-lock.json": "".join(f"{i}\n" for i in range(5000))}, "work")
+    run(fake, repo, "--prepare")
+    scope, _, _ = prepared(repo)
+    assert scope["changed_lines"] == 2 and scope["model"] == "sonnet"
+
+
+def test_summary_shows_model(fake, repo, monkeypatch):
+    model_for(fake, repo, monkeypatch, 10)
+    review(fake, repo)
+    assert "11 changed lines, sonnet" in fake.notes[-1]["body"]

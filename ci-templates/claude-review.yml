@@ -25,6 +25,7 @@
 # MRs (or pushes) that touch only docs, images, lockfiles or generated files skip Claude, and
 # lockfiles and generated files are never in the diff. Add patterns per project with a
 # REVIEW_EXCLUDE variable, e.g. "*.generated.ts,fixtures/".
+# Diffs up to 400 changed lines are reviewed with Sonnet, larger ones with Opus.
 
 claude-review:
   stage: review
@@ -39,6 +40,11 @@ claude-review:
     GITLAB_API_URL: "http://gitlab:8929/api/v4"
     TEMPLATES_PROJECT: "workspace%2Fci-templates"
     REVIEW_MAX_TURNS: "40"
+    # Model by diff size (added + removed lines). Override per project with CI variables,
+    # or set REVIEW_MODEL to use one model for every review.
+    REVIEW_SMALL_DIFF_LINES: "400"
+    REVIEW_MODEL_SMALL: "sonnet"
+    REVIEW_MODEL_LARGE: "opus"
   rules:
     - if: $CI_PIPELINE_SOURCE != "merge_request_event"
       when: never
@@ -75,4 +81,5 @@ claude-review:
       claude -p "$(cat /tmp/review-prompt.md)"
       --allowedTools "Read Grep Glob Write"
       --max-turns "$REVIEW_MAX_TURNS"
+      --model "$(cat .claude-review-model)"
     - python3 /tmp/post_review.py .claude-review.json
